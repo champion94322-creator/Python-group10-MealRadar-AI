@@ -33,7 +33,7 @@ def _mtimes() -> tuple:
 
 
 @st.cache_data(show_spinner="讀取資料中…")
-def get_dataset(_mtimes: tuple):
+def get_dataset(mtimes: tuple):  # 參數名不可加底線，否則 Streamlit 不會拿它當快取鍵
     return load_all()
 
 
