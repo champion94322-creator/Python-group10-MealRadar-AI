@@ -1,3 +1,7 @@
+# MealRadar AI：本機產生的辨識紀錄與 Claude 設定
+data/vision_eval_log.csv
+.claude/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

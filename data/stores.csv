@@ -1,0 +1,7 @@
+store_id,store_name,store_type,location,walk_minutes,open_time,close_time
+S001,小樹餐車,food_truck,工程一館旁,3,11:00,14:00
+S002,晨光便利商店,convenience,宿舍區一樓,6,07:00,23:00
+S003,好食自助餐,buffet,學生餐廳一樓,4,11:00,20:00
+S004,阿明小吃,snack,後門商圈,9,11:00,20:30
+S005,夜行餐車,food_truck,圖書館前廣場,2,17:00,21:00
+S006,綠葉輕食,snack,文學院旁,5,10:30,20:00
