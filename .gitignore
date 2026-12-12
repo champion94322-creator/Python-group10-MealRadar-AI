@@ -1,5 +1,9 @@
 # MealRadar AI：本機產生的辨識紀錄與 Claude 設定
 data/vision_eval_log.csv
+# 實測模式：真實回報、現場照片、辨識用量都只留在本機
+data/trial/reports.csv
+data/trial/photos/
+data/trial/vision_usage.json
 .claude/
 
 # Byte-compiled / optimized / DLL files

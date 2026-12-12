@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import csv
+import hmac
+import os
 import uuid
 from datetime import date, datetime, time
 
@@ -12,7 +14,9 @@ import generate_data
 from core import (CATEGORY_LABELS, CONFIRM_REPORTERS, CROWD_LABELS, DATA_DIR, REPORT_COOLDOWN, REPORT_MAX_AGE,
                   STALE_MINUTES, STOCK_LABELS, STORE_TYPE_LABELS, WEATHER_LABELS, WEIGHTS, Query, SellOutPredictor,
                   add_report, append_inventory, current_listing, load_all, parse_query, recommend)
-from vision import azure_configured, match_item, recognize
+import trial_app
+from trial import DIET_OPTIONS, parse_diet
+from vision import backend_name, match_item, recognize
 
 st.set_page_config(page_title="MealRadar AI", page_icon="🍱", layout="wide")
 
@@ -30,6 +34,72 @@ CROWD_ICONS = {"none": "🟢", "short": "🟡", "medium": "🟠", "long": "🔴"
 
 # 匿名代號：只用來避免同一人短時間重複回報，不連結任何個資
 st.session_state.setdefault("sid", uuid.uuid4().hex[:8])
+
+
+# ---------------------------------------------------------------------------
+# 通行碼：透過公開網址（Cloudflare 通道）或區網連進來時才需要；在筆電上用 localhost 打開不用
+# ---------------------------------------------------------------------------
+
+def _is_local() -> bool:
+    host = (st.context.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+PASSCODE = os.getenv("MEALRADAR_PASSCODE", "")  # 寫在 .env，vision 匯入時已讀入
+if PASSCODE and not _is_local() and not st.session_state.get("authed"):
+    st.title("🍱 MealRadar AI")
+    with st.form("passcode"):
+        code = st.text_input("請輸入通行碼", type="password")
+        if st.form_submit_button("進入", type="primary"):
+            if hmac.compare_digest(code.strip(), PASSCODE):
+                st.session_state.authed = True
+                st.rerun()
+            st.error("通行碼不對")
+    st.stop()
+
+
+# ---------------------------------------------------------------------------
+# 第一次使用：飲食問卷。答案存在網址的 ?diet=...，加到手機主畫面後下次自動套用，伺服器不存
+# ---------------------------------------------------------------------------
+
+if "diet" not in st.query_params:
+    st.title("🍱 歡迎使用 MealRadar")
+    st.markdown("先花 10 秒告訴我們你的飲食習慣，推薦時會自動避開不能吃的餐點。")
+    with st.form("diet_form"):
+        c1, c2 = st.columns(2)
+        nopork = c1.checkbox("不吃豬")
+        nobeef = c2.checkbox("不吃牛")
+        veg = st.radio("素食", ["不吃素", "蛋奶素", "全素"], horizontal=True)
+        nospicy = st.checkbox("不吃辣")
+        st.caption("答案只存在這個網頁的網址裡，不會上傳或記錄到伺服器。把網頁加到手機主畫面，下次就不用再填。")
+        if st.form_submit_button("開始使用", type="primary"):
+            picked = [k for k, on in [("nopork", nopork), ("nobeef", nobeef), ("nospicy", nospicy)] if on]
+            picked += {"蛋奶素": ["lacto"], "全素": ["vegan"]}.get(veg, [])
+            st.query_params["diet"] = ",".join(picked) or "none"
+            st.rerun()
+    st.stop()
+
+DIET = parse_diet(st.query_params.get("diet"))
+
+MODES = ["📍 實測模式（真實店家）", "🎬 示範模式（虛構店家）"]
+with st.sidebar:
+    st.title("🍱 MealRadar AI")
+    st.caption("現在哪裡不用等、還有沒有得吃")
+    mode = st.radio("模式", MODES, key="mode")
+    st.caption("飲食限制：" + ("、".join(DIET_OPTIONS[x] for x in sorted(DIET)) or "無"))
+    if st.button("重新填寫飲食問卷"):
+        del st.query_params["diet"]
+        st.rerun()
+    st.toggle(f"即時更新（每 {REFRESH_SECONDS} 秒）", value=True, key="live",
+              help="自動重新讀取其他人的回報；Demo 時開著，就能看到別支手機的回報出現")
+    st.caption(f"你的匿名代號：{st.session_state.sid}")
+    if not PASSCODE and not _is_local():
+        st.warning("尚未設定通行碼，拿到網址的人都能使用")
+    st.divider()
+
+if mode == MODES[0]:
+    trial_app.render(st.session_state.sid, DIET, st.session_state.get("live", True))
+    st.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -121,8 +191,6 @@ def result_table(df: pd.DataFrame) -> pd.DataFrame:
 ds, predictor = load()
 
 with st.sidebar:
-    st.title("🍱 MealRadar AI")
-    st.caption("校園餐點即時餘量查詢與售完預測")
     choice = st.radio("用餐情境", [*SCENARIOS, CUSTOM])
     if choice == CUSTOM:
         d = st.date_input("日期", date(2026, 12, 7))
@@ -133,13 +201,7 @@ with st.sidebar:
         now, weather = SCENARIOS[choice]
     st.info(f"🕒 {now:%Y-%m-%d}（{'一二三四五六日'[now.weekday()]}）{now:%H:%M}　{WEATHER_LABELS[weather]}")
 
-    st.toggle(f"即時更新（每 {REFRESH_SECONDS} 秒）", value=True, key="live",
-              help="自動重新讀取其他人的回報與店家更新；Demo 時開著，就能看到別支手機的回報出現")
-    st.caption(f"你的匿名代號：{st.session_state.sid}")
-
-    st.divider()
-    ai_status = "Azure OpenAI 已設定" if azure_configured() else "未設定 Azure，使用示範模式"
-    st.caption(f"拍照辨識：{ai_status}")
+    st.caption(f"拍照辨識：{backend_name()}")
     if st.button("重設示範資料", help="重新產生 data/ 底下的 CSV，清除店家頁的更新紀錄"):
         generate_data.main()
         VISION_LOG.unlink(missing_ok=True)

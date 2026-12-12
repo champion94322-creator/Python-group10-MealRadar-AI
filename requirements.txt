@@ -1,5 +1,7 @@
 pandas>=2.2
 streamlit>=1.40
 pytest>=8.0
-# 選用：啟用 Azure OpenAI 拍照辨識時才需要
-# openai>=1.50
+# 拍照辨識（OpenRouter／Azure OpenAI）與人臉模糊化
+openai>=1.50
+# 4.10 版有附人臉偵測模型；更新的版本沒有附
+opencv-python-headless==4.10.0.84
