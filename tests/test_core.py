@@ -150,3 +150,119 @@ def test_sellout_eta_uses_average_rate():
 ])
 def test_parse_query(text, expected):
     assert parse_query(text) == expected
+
+
+# --- 顧客回報 ---------------------------------------------------------------
+
+from core import add_report, summarize_crowd_reports  # noqa: E402
+
+
+def rpt(hhmm, session, store, item, kind, value):
+    h, m = map(int, hhmm.split(":"))
+    return {"reported_at": NOW.replace(hour=h, minute=m), "session_id": session, "store_id": store,
+            "item_id": item, "kind": kind, "value": value}
+
+
+def with_reports(ds, rows):
+    ds.reports = pd.DataFrame(rows, columns=["reported_at", "session_id", "store_id", "item_id", "kind", "value"])
+    return ds
+
+
+def test_one_sold_out_report_only_warns_two_excludes():
+    ds = with_reports(make_dataset([inv("M1", 5, "11:50")]), [rpt("11:58", "a", "S1", "M1", "stock", "sold_out")])
+    ranked, _ = run(ds, Query(200, None, 10))
+    assert list(ranked["item_id"]) == ["M1"]
+    assert ranked.loc[0, "report_status"] == "sold_out" and ranked.loc[0, "report_count"] == 1
+
+    ds.reports = pd.concat([ds.reports, pd.DataFrame([rpt("11:59", "b", "S1", "M1", "stock", "sold_out")])])
+    ranked, excluded = run(ds, Query(200, None, 10))
+    assert ranked.empty
+    assert excluded.loc[0, "reason"] == "顧客回報已售完（2 人）"
+
+
+def test_same_person_counts_once():
+    ds = with_reports(make_dataset([inv("M1", 5, "11:50")]), [rpt("11:55", "a", "S1", "M1", "stock", "sold_out"),
+                                                             rpt("11:58", "a", "S1", "M1", "stock", "sold_out")])
+    ranked, _ = run(ds, Query(200, None, 10))
+    assert ranked.loc[0, "report_count"] == 1
+
+
+def test_store_update_overrides_older_reports():
+    ds = with_reports(make_dataset([inv("M1", 5, "11:56")]), [rpt("11:52", "a", "S1", "M1", "stock", "sold_out"),
+                                                             rpt("11:53", "b", "S1", "M1", "stock", "sold_out")])
+    ranked, _ = run(ds, Query(200, None, 10))
+    assert list(ranked["item_id"]) == ["M1"] and ranked.loc[0, "report_status"] is None
+
+
+def test_old_reports_expire():
+    ds = with_reports(make_dataset([inv("M1", 5, "11:00")]), [rpt("11:20", "a", "S1", "M1", "stock", "sold_out"),
+                                                             rpt("11:25", "b", "S1", "M1", "stock", "sold_out")])
+    ranked, _ = run(ds, Query(200, None, 10))  # 35、40 分鐘前的回報已失效
+    assert list(ranked["item_id"]) == ["M1"]
+
+
+def test_newer_reports_outweigh_older_ones():
+    ds = with_reports(make_dataset([inv("M1", 5, "11:30")]), [rpt("11:35", "a", "S1", "M1", "stock", "plenty"),
+                                                             rpt("11:58", "b", "S1", "M1", "stock", "low")])
+    listing = current_listing(ds, SellOutPredictor(ds.sales), NOW, "sunny")
+    assert listing.loc[0, "report_status"] == "low"
+
+
+def test_low_stock_report_moves_eta_earlier():
+    ds = with_reports(make_dataset([inv("M1", 50, "11:50")]), [rpt("11:58", "a", "S1", "M1", "stock", "low")])
+    listing = current_listing(ds, SellOutPredictor(ds.sales), NOW, "sunny")
+    assert listing.loc[0, "eta_model"] is None  # 沒有銷售資料，模型預測打烊前賣不完
+    assert listing.loc[0, "eta"] == NOW.replace(minute=15)
+
+
+def test_customer_report_counts_as_fresh_data():
+    ds = with_reports(make_dataset([inv("M1", 5, "11:20")]), [rpt("11:58", "a", "S1", "M1", "stock", "plenty")])
+    listing = current_listing(ds, SellOutPredictor(ds.sales), NOW, "sunny")
+    assert not listing.loc[0, "stale"] and listing.loc[0, "fresh_age"] == 2
+
+
+def test_queue_wait_uses_store_type_and_delays_pickup():
+    ds = make_dataset([inv("M1", 1, "11:55")],
+                      [["2026-11-30", 0, "12:00", "M1", "sunny", True, 1]])  # 每 10 分鐘賣 1 份 → 12:10 售完
+    ranked, _ = run(ds, Query(200, None, 10))
+    assert list(ranked["item_id"]) == ["M1"]  # 走 2 分鐘就到，來得及
+
+    ds = with_reports(ds, [rpt("11:59", "a", "S1", "", "crowd", "medium")])  # 餐車排 8 人 × 1.5 分 = 12 分
+    crowd = summarize_crowd_reports(ds.reports, ds.stores, NOW)
+    assert crowd.loc[0, "wait_min"] == 12
+    ranked, excluded = run(ds, Query(200, None, 10))
+    assert ranked.empty and excluded.loc[0, "reason"] == "預計抵達前售完"
+
+
+def test_shorter_queue_scores_higher():
+    base = [inv("M1", 5, "11:55")]
+    short = with_reports(make_dataset(base), [rpt("11:59", "a", "S1", "", "crowd", "none")])
+    long_ = with_reports(make_dataset(base), [rpt("11:59", "a", "S1", "", "crowd", "long")])
+    s1, _ = run(short, Query(200, None, 10))
+    s2, _ = run(long_, Query(200, None, 10))
+    assert s1.loc[0, "fit_wait"] == 100 and s1.loc[0, "score"] > s2.loc[0, "score"]
+
+
+def test_add_report_cooldown_and_validation(tmp_path):
+    ok, _ = add_report("a", "S1", "M1", "stock", "low", NOW, tmp_path)
+    assert ok
+    ok, msg = add_report("a", "S1", "M1", "stock", "sold_out", NOW.replace(minute=3), tmp_path)
+    assert not ok and "5 分鐘" in msg
+    assert add_report("b", "S1", "M1", "stock", "sold_out", NOW.replace(minute=3), tmp_path)[0]  # 別人可以
+    assert add_report("a", "S1", "M1", "stock", "sold_out", NOW.replace(minute=6), tmp_path)[0]  # 冷卻結束
+    assert add_report("a", "S1", "", "crowd", "short", NOW.replace(minute=3), tmp_path)[0]  # 不同項目
+    assert not add_report("a", "S1", "M1", "stock", "maybe", NOW, tmp_path)[0]
+
+
+def test_invalid_reports_are_reported_not_crashing(tmp_path):
+    from core import validate_reports
+    menu = pd.DataFrame([{"item_id": "M1", "store_id": "S1"}, {"item_id": "M2", "store_id": "S2"}])
+    raw = pd.DataFrame([
+        ["2026-12-07 11:50", "a", "S1", "M1", "stock", "low"],
+        ["2026-12-07 11:50", "a", "S1", "M2", "stock", "low"],      # 餐點不屬於這家店
+        ["2026-12-07 11:50", "a", "S1", "", "crowd", "huge"],       # 不接受的人潮值
+        ["昨天", "a", "S1", "", "crowd", "none"],
+        ["2026-12-07 11:50", "", "S1", "", "crowd", "none"],         # 沒有匿名代號
+    ], columns=["reported_at", "session_id", "store_id", "item_id", "kind", "value"])
+    ok, errors = validate_reports(raw, menu)
+    assert len(ok) == 1 and len(errors) == 4

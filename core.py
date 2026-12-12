@@ -1,4 +1,4 @@
-"""MealRadar AI 核心邏輯：資料讀取與驗證、售完時間預測、推薦評分、自然語言條件解析。"""
+"""MealRadar AI 核心邏輯：資料讀取與驗證、顧客回報、售完時間預測、推薦評分、自然語言條件解析。"""
 from __future__ import annotations
 
 import csv
@@ -24,7 +24,22 @@ SLOT = timedelta(minutes=10)
 STALE_MINUTES = 30
 TIME_FMT = "%Y-%m-%d %H:%M"
 
-WEIGHTS = {"availability": 0.35, "price": 0.25, "distance": 0.25, "freshness": 0.15}
+WEIGHTS = {"availability": 0.30, "price": 0.20, "distance": 0.20, "wait": 0.15, "freshness": 0.15}
+
+# 顧客回報
+STOCK_LABELS = {"plenty": "還很多", "low": "快沒了", "sold_out": "賣完了"}
+CROWD_LABELS = {"none": "不用排", "short": "排 1–5 人", "medium": "排 6–10 人", "long": "超過 10 人"}
+REPORT_VALUES = {"stock": set(STOCK_LABELS), "crowd": set(CROWD_LABELS)}
+STOCK_SEVERITY = {"plenty": 0, "low": 1, "sold_out": 2}
+CROWD_PEOPLE = {"none": 0, "short": 3, "medium": 8, "long": 12}            # 各級距的代表排隊人數
+SERVICE_MINUTES = {"convenience": 0.5, "food_truck": 1.5, "buffet": 1.0, "snack": 1.2}  # 每位客人結帳分鐘數
+REPORT_HALF_LIFE = 15      # 回報每過 15 分鐘權重減半
+REPORT_MAX_AGE = 30        # 超過 30 分鐘的回報不再採用
+REPORT_COOLDOWN = 5        # 同一人對同一項目 5 分鐘內只能回報一次
+CONFIRM_REPORTERS = 2      # 至少 2 人回報「賣完了」才從推薦清單排除
+LOW_STOCK_MINUTES = 15     # 回報「快沒了」時，視為 15 分鐘內可能售完
+WAIT_UNKNOWN_FIT = 80      # 沒有人潮回報時的等待分數（中性偏高）
+REPORT_COLUMNS = ["reported_at", "session_id", "store_id", "item_id", "kind", "value"]
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +148,41 @@ def validate_sales(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     return out, errors
 
 
+def validate_reports(df: pd.DataFrame, menu: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """顧客回報：stock 要對應到該店的餐點；crowd 只看店家，item_id 留空。"""
+    item_store = dict(zip(menu["item_id"], menu["store_id"]))
+    store_ids = set(menu["store_id"])
+    rows, errors = [], []
+    for i, r in df.iterrows():
+        try:
+            try:
+                at = datetime.strptime(str(r["reported_at"]).strip(), TIME_FMT)
+            except ValueError:
+                raise ValueError(f"reported_at 格式錯誤：{r['reported_at']!r}") from None
+            sid = str(r["session_id"]).strip()
+            if not sid:
+                raise ValueError("session_id 空白")
+            kind, value = str(r["kind"]).strip(), str(r["value"]).strip()
+            if kind not in REPORT_VALUES:
+                raise ValueError(f"未知的 kind：{kind!r}")
+            if value not in REPORT_VALUES[kind]:
+                raise ValueError(f"{kind} 不接受的 value：{value!r}")
+            store_id, item_id = str(r["store_id"]).strip(), str(r["item_id"]).strip()
+            if store_id not in store_ids:
+                raise ValueError(f"對應不到店家：{store_id!r}")
+            if kind == "stock" and item_store.get(item_id) != store_id:
+                raise ValueError(f"餐點 {item_id!r} 不屬於店家 {store_id}")
+            rows.append({"reported_at": at, "session_id": sid, "store_id": store_id,
+                         "item_id": item_id if kind == "stock" else "", "kind": kind, "value": value})
+        except ValueError as e:
+            errors.append(f"customer_reports.csv 第 {i + 2} 列：{e}")
+    return pd.DataFrame(rows, columns=REPORT_COLUMNS), errors
+
+
+def _empty_reports() -> pd.DataFrame:
+    return pd.DataFrame(columns=REPORT_COLUMNS)
+
+
 @dataclass
 class Dataset:
     stores: pd.DataFrame
@@ -140,6 +190,7 @@ class Dataset:
     inventory: pd.DataFrame
     sales: pd.DataFrame
     errors: list[str] = field(default_factory=list)
+    reports: pd.DataFrame = field(default_factory=_empty_reports)
 
 
 def _read_csv(path: Path, required: list[str]) -> tuple[pd.DataFrame, list[str]]:
@@ -182,7 +233,14 @@ def load_all(data_dir: Path = DATA_DIR) -> Dataset:
     sales, e = validate_sales(raw)
     errors += e
 
-    return Dataset(stores, menu, inventory, sales, errors)
+    reports = _empty_reports()
+    if (data_dir / "customer_reports.csv").exists():  # 回報檔可有可無，沒有就當作還沒人回報
+        raw, e = _read_csv(data_dir / "customer_reports.csv", REPORT_COLUMNS)
+        errors += e
+        reports, e = validate_reports(raw, menu)
+        errors += e
+
+    return Dataset(stores, menu, inventory, sales, errors, reports)
 
 
 def append_inventory(rows: list[dict], data_dir: Path = DATA_DIR) -> None:
@@ -194,6 +252,87 @@ def append_inventory(rows: list[dict], data_dir: Path = DATA_DIR) -> None:
             disc = r.get("discount_price")
             writer.writerow([r["item_id"], int(r["quantity"]), r["updated_at"].strftime(TIME_FMT), r["source"],
                              "" if disc is None or pd.isna(disc) else int(disc)])
+
+
+def add_report(session_id: str, store_id: str, item_id: str, kind: str, value: str, at: datetime,
+               data_dir: Path = DATA_DIR) -> tuple[bool, str]:
+    """寫入一筆顧客回報。同一人對同一項目 REPORT_COOLDOWN 分鐘內重複回報會被擋下。"""
+    if kind not in REPORT_VALUES or value not in REPORT_VALUES[kind]:
+        return False, "回報內容不正確"
+    target = item_id if kind == "stock" else store_id
+    path = data_dir / "customer_reports.csv"
+    if path.exists():
+        raw, _ = _read_csv(path, REPORT_COLUMNS)
+        for r in raw.itertuples():
+            if r.session_id != session_id or r.kind != kind:
+                continue
+            if (r.item_id if kind == "stock" else r.store_id) != target:
+                continue
+            try:
+                prev = datetime.strptime(r.reported_at, TIME_FMT)
+            except ValueError:
+                continue
+            if timedelta(0) <= at - prev < timedelta(minutes=REPORT_COOLDOWN):
+                return False, f"你在 {REPORT_COOLDOWN} 分鐘內回報過這一項了，晚點再回報吧"
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(REPORT_COLUMNS)
+        w.writerow([at.strftime(TIME_FMT), session_id, store_id, item_id if kind == "stock" else "", kind, value])
+    return True, "謝謝回報！其他同學現在就看得到"
+
+
+def _active_reports(reports: pd.DataFrame, kind: str, now: datetime) -> pd.DataFrame:
+    """取出仍有效的回報（0–REPORT_MAX_AGE 分鐘內），每人每個項目只留最新一筆，並計算時間衰減權重。"""
+    df = reports[reports["kind"] == kind].copy()
+    if df.empty:
+        return df.assign(age_min=pd.Series(dtype=float), weight=pd.Series(dtype=float))
+    df["age_min"] = (now - pd.to_datetime(df["reported_at"])).dt.total_seconds() / 60
+    df = df[(df["age_min"] >= 0) & (df["age_min"] <= REPORT_MAX_AGE)]
+    target = "item_id" if kind == "stock" else "store_id"
+    df = df.sort_values("reported_at", kind="stable").groupby([target, "session_id"]).tail(1)
+    df["weight"] = 0.5 ** (df["age_min"] / REPORT_HALF_LIFE)
+    return df
+
+
+def summarize_stock_reports(reports: pd.DataFrame, now: datetime,
+                            store_updated: dict[str, datetime]) -> pd.DataFrame:
+    """每個品項的顧客回報結論。店家在回報之後重新更新過，該回報就不再採用（店家資料優先）。
+
+    回傳欄位：item_id、report_status、report_count（支持該結論的人數）、report_age（最新一筆幾分鐘前）。
+    """
+    cols = ["item_id", "report_status", "report_count", "report_age"]
+    df = _active_reports(reports, "stock", now)
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    store_time = df["item_id"].map(store_updated)
+    df = df[store_time.isna() | (pd.to_datetime(df["reported_at"]) > store_time)]
+    rows = []
+    for item_id, g in df.groupby("item_id"):
+        w = g.groupby("value")["weight"].sum()
+        # 權重最高者為結論；同分時取較嚴重的狀態，寧可提醒也不要讓人白跑
+        status = max(w.index, key=lambda v: (round(w[v], 6), STOCK_SEVERITY[v]))
+        support = g[g["value"] == status]
+        rows.append({"item_id": item_id, "report_status": status, "report_count": len(support),
+                     "report_age": int(support["age_min"].min())})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def summarize_crowd_reports(reports: pd.DataFrame, stores: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    """每家店的人潮：依時間衰減權重平均排隊人數，再乘上該類店家每位客人的結帳時間得到等待分鐘數。"""
+    cols = ["store_id", "queue_people", "wait_min", "crowd_count", "crowd_age"]
+    df = _active_reports(reports, "crowd", now)
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    service = dict(zip(stores["store_id"], stores["store_type"].map(SERVICE_MINUTES)))
+    rows = []
+    for store_id, g in df.groupby("store_id"):
+        people = float((g["value"].map(CROWD_PEOPLE) * g["weight"]).sum() / g["weight"].sum())
+        rows.append({"store_id": store_id, "queue_people": round(people, 1),
+                     "wait_min": round(people * service.get(store_id, 1.0), 1),
+                     "crowd_count": len(g), "crowd_age": int(g["age_min"].min())})
+    return pd.DataFrame(rows, columns=cols)
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +393,13 @@ class SellOutPredictor:
 # ---------------------------------------------------------------------------
 
 def current_listing(ds: Dataset, predictor: SellOutPredictor, now: datetime, weather: str) -> pd.DataFrame:
-    """每個品項取「今天、now 之前」最新一筆庫存紀錄，並計算預計售完時間。"""
+    """每個品項取「今天、now 之前」最新一筆庫存紀錄，計算預計售完時間，再合併顧客回報。
+
+    顧客回報的影響：
+    - 「快沒了」或只有 1 人回報「賣完了」：售完預測提前到最晚 now + LOW_STOCK_MINUTES。
+    - 至少 CONFIRM_REPORTERS 人回報「賣完了」：customer_sold_out = True，推薦時排除。
+    - 顧客回報也算資料新鮮度：店家資料過時、但有顧客剛回報，就不再標示「資料可能不準」。
+    """
     inv = ds.inventory
     inv = inv[(inv["updated_at"] <= now) & (inv["updated_at"].dt.date == now.date())]
     latest = inv.sort_values("updated_at", kind="stable").groupby("item_id").tail(1)
@@ -268,8 +413,27 @@ def current_listing(ds: Dataset, predictor: SellOutPredictor, now: datetime, wea
     df["stale"] = df["age_min"] > STALE_MINUTES
     df["open_at"] = df["open_time"].map(lambda t: datetime.combine(now.date(), t))
     df["close_at"] = df["close_time"].map(lambda t: datetime.combine(now.date(), t))
-    df["eta"] = [predictor.predict_sellout(r.item_id, r.quantity, now, weather, r.close_at)
-                 for r in df.itertuples()]
+    df["eta_model"] = [predictor.predict_sellout(r.item_id, r.quantity, now, weather, r.close_at)
+                       for r in df.itertuples()]
+
+    stock = summarize_stock_reports(ds.reports, now, dict(zip(df["item_id"], df["updated_at"])))
+    df = df.merge(stock, on="item_id", how="left")
+    crowd = summarize_crowd_reports(ds.reports, ds.stores, now)
+    df = df.merge(crowd, on="store_id", how="left")
+
+    for c in ["report_age", "queue_people", "wait_min", "crowd_count"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["report_status"] = df["report_status"].astype(object).where(df["report_status"].notna(), None)
+    df["report_count"] = df["report_count"].fillna(0).astype(int)
+    df["customer_sold_out"] = (df["report_status"] == "sold_out") & (df["report_count"] >= CONFIRM_REPORTERS)
+    warn = df["report_status"].isin(["low", "sold_out"])
+    cap = now + timedelta(minutes=LOW_STOCK_MINUTES)
+    df["eta"] = [min(e, cap) if w and pd.notna(e) else (cap if w else e)
+                 for e, w in zip(df["eta_model"], warn)]
+    df["eta"] = df["eta"].astype(object).where(df["eta"].notna(), None)
+
+    df["fresh_age"] = df[["age_min", "report_age"]].min(axis=1).astype(int)
+    df["stale"] = df["fresh_age"] > STALE_MINUTES
     return df.sort_values("item_id").reset_index(drop=True)
 
 
@@ -293,9 +457,13 @@ def recommend(listing: pd.DataFrame, query: Query, now: datetime) -> tuple[pd.Da
     kept, excluded = [], []
     for r in listing.itertuples():
         arrival = now + timedelta(minutes=int(r.walk_minutes))
+        wait = 0.0 if pd.isna(r.wait_min) else float(r.wait_min)
+        pickup = arrival + timedelta(minutes=wait)  # 真正拿到餐點的時間＝走過去＋排隊
         reason = None
         if r.quantity <= 0:
             reason = "已售完"
+        elif r.customer_sold_out:
+            reason = f"顧客回報已售完（{r.report_count} 人）"
         elif r.walk_minutes > query.max_walk:
             reason = f"步行 {r.walk_minutes} 分鐘，超過上限"
         elif query.category and r.category != query.category:
@@ -304,11 +472,12 @@ def recommend(listing: pd.DataFrame, query: Query, now: datetime) -> tuple[pd.Da
             reason = f"{r.effective_price} 元，超出預算"
         elif not (r.open_at <= arrival < r.close_at):
             reason = "抵達時未營業"
-        elif pd.notna(r.eta) and r.eta <= arrival:
+        elif pd.notna(r.eta) and r.eta <= pickup:
             reason = "預計抵達前售完"
 
         row = r._asdict()
         row["arrival"] = arrival
+        row["pickup"] = pickup
         if reason:
             row["reason"] = reason
             excluded.append(row)
@@ -317,18 +486,20 @@ def recommend(listing: pd.DataFrame, query: Query, now: datetime) -> tuple[pd.Da
         if pd.isna(r.eta):
             avail = 100.0
         else:
-            avail = _clamp((r.eta - arrival).total_seconds() / 60 / 60 * 100)
+            avail = _clamp((r.eta - pickup).total_seconds() / 60 / 60 * 100)
         price = 60 + 40 * (query.budget - r.effective_price) / max(query.budget, 1)
         if pd.notna(r.discount_price):
             price += 15
         price = _clamp(price)
         dist = _clamp(100 - 70 * r.walk_minutes / max(query.max_walk, 1))
-        fresh = _clamp(100 - r.age_min * 100 / 60)
+        wait_fit = WAIT_UNKNOWN_FIT if pd.isna(r.wait_min) else _clamp(100 - wait * 100 / 15)
+        fresh = _clamp(100 - r.fresh_age * 100 / 60)
         row.update({
             "fit_availability": round(avail, 1), "fit_price": round(price, 1),
-            "fit_distance": round(dist, 1), "fit_freshness": round(fresh, 1),
+            "fit_distance": round(dist, 1), "fit_wait": round(wait_fit, 1), "fit_freshness": round(fresh, 1),
             "score": round(WEIGHTS["availability"] * avail + WEIGHTS["price"] * price
-                           + WEIGHTS["distance"] * dist + WEIGHTS["freshness"] * fresh, 1),
+                           + WEIGHTS["distance"] * dist + WEIGHTS["wait"] * wait_fit
+                           + WEIGHTS["freshness"] * fresh, 1),
         })
         kept.append(row)
 

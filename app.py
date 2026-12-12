@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import csv
+import uuid
 from datetime import date, datetime, time
 
 import pandas as pd
 import streamlit as st
 
 import generate_data
-from core import (CATEGORY_LABELS, DATA_DIR, STALE_MINUTES, STORE_TYPE_LABELS, WEATHER_LABELS, Query,
-                  SellOutPredictor, append_inventory, current_listing, load_all, parse_query, recommend)
+from core import (CATEGORY_LABELS, CONFIRM_REPORTERS, CROWD_LABELS, DATA_DIR, REPORT_COOLDOWN, REPORT_MAX_AGE,
+                  STALE_MINUTES, STOCK_LABELS, STORE_TYPE_LABELS, WEATHER_LABELS, WEIGHTS, Query, SellOutPredictor,
+                  add_report, append_inventory, current_listing, load_all, parse_query, recommend)
 from vision import azure_configured, match_item, recognize
 
 st.set_page_config(page_title="MealRadar AI", page_icon="🍱", layout="wide")
@@ -22,6 +24,12 @@ SCENARIOS = {
 CUSTOM = "自訂時間與天氣"
 CATEGORY_OPTIONS = [None, *CATEGORY_LABELS]
 VISION_LOG = DATA_DIR / "vision_eval_log.csv"
+REFRESH_SECONDS = 10
+STOCK_ICONS = {"plenty": "🟢", "low": "🟡", "sold_out": "🔴"}
+CROWD_ICONS = {"none": "🟢", "short": "🟡", "medium": "🟠", "long": "🔴"}
+
+# 匿名代號：只用來避免同一人短時間重複回報，不連結任何個資
+st.session_state.setdefault("sid", uuid.uuid4().hex[:8])
 
 
 # ---------------------------------------------------------------------------
@@ -64,8 +72,29 @@ def fmt_eta(eta) -> str:
 
 
 def fmt_age(r) -> str:
-    text = f"{int(r['age_min'])} 分鐘前"
-    return f"⚠️ {text}，資料可能不準" if r["stale"] else text
+    text = f"店家 {int(r['age_min'])} 分鐘前"
+    if r["stale"]:
+        return f"⚠️ {text}，資料可能不準"
+    if r["fresh_age"] < r["age_min"]:
+        text += f"・顧客 {int(r['fresh_age'])} 分鐘前"
+    return text
+
+
+def fmt_report(r) -> str:
+    status = r["report_status"]
+    if status is None or pd.isna(status):
+        return "—"
+    label = "可能已售完" if status == "sold_out" and r["report_count"] < CONFIRM_REPORTERS else STOCK_LABELS[status]
+    return f"{STOCK_ICONS[status]} {label}（{int(r['report_count'])} 人・{int(r['report_age'])} 分鐘前）"
+
+
+def fmt_crowd(r) -> str:
+    if pd.isna(r["wait_min"]):
+        return "尚無回報"
+    who = f"（{int(r['crowd_count'])} 人回報）"
+    if r["queue_people"] < 0.5:
+        return "不用排" + who
+    return f"約 {r['queue_people']:.0f} 人・等 {r['wait_min']:.0f} 分" + who
 
 
 def result_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -77,7 +106,9 @@ def result_table(df: pd.DataFrame) -> pd.DataFrame:
         "價格": df.apply(fmt_price, axis=1),
         "剩餘份數": df["quantity"],
         "售完預測": df["eta"].map(fmt_eta),
+        "顧客回報": df.apply(fmt_report, axis=1),
         "步行": df["walk_minutes"].map(lambda m: f"{m} 分鐘"),
+        "排隊": df.apply(fmt_crowd, axis=1),
         "資料更新": df.apply(fmt_age, axis=1),
         "推薦分數": df["score"],
     })
@@ -102,6 +133,10 @@ with st.sidebar:
         now, weather = SCENARIOS[choice]
     st.info(f"🕒 {now:%Y-%m-%d}（{'一二三四五六日'[now.weekday()]}）{now:%H:%M}　{WEATHER_LABELS[weather]}")
 
+    st.toggle(f"即時更新（每 {REFRESH_SECONDS} 秒）", value=True, key="live",
+              help="自動重新讀取其他人的回報與店家更新；Demo 時開著，就能看到別支手機的回報出現")
+    st.caption(f"你的匿名代號：{st.session_state.sid}")
+
     st.divider()
     ai_status = "Azure OpenAI 已設定" if azure_configured() else "未設定 Azure，使用示範模式"
     st.caption(f"拍照辨識：{ai_status}")
@@ -123,7 +158,19 @@ if ds.errors:
 
 listing = current_listing(ds, predictor, now, weather)
 
-tab_find, tab_store, tab_sale, tab_compare = st.tabs(["🔍 找餐", "🏪 店家更新", "🏷️ 剩食出清", "📊 情境比較"])
+
+def live(fn):
+    """包成 Streamlit fragment：開啟即時更新時，每 REFRESH_SECONDS 秒只重跑這一塊，不必整頁重新整理。"""
+    return st.fragment(run_every=REFRESH_SECONDS if st.session_state.get("live", True) else None)(fn)
+
+
+def fresh_listing() -> pd.DataFrame:
+    d, p = load()
+    return current_listing(d, p, now, weather)
+
+
+tab_find, tab_report, tab_store, tab_sale, tab_compare = st.tabs(
+    ["🔍 找餐", "📣 我要回報", "🏪 店家更新", "🏷️ 剩食出清", "📊 情境比較"])
 
 # ---------------------------------------------------------------------------
 # 找餐頁
@@ -138,7 +185,7 @@ with tab_find:
     c1, c2 = st.columns([4, 1])
     text = c1.text_input("想吃什麼？", placeholder="例如：80 元內想吃飯，5 分鐘內走得到",
                          label_visibility="collapsed")
-    if c2.button("解析條件", use_container_width=True, type="primary") and text.strip():
+    if c2.button("解析條件", width="stretch", type="primary") and text.strip():
         q = parse_query(text, Query(st.session_state.q_budget, None, st.session_state.q_walk))
         st.session_state.q_budget = max(30, min(200, q.budget))
         st.session_state.q_category = q.category
@@ -153,28 +200,95 @@ with tab_find:
     c3.slider("可接受步行時間（分鐘）", 1, 15, key="q_walk")
     query = Query(st.session_state.q_budget, st.session_state.q_category, st.session_state.q_walk)
 
-    ranked, excluded = recommend(listing, query, now) if not listing.empty else (pd.DataFrame(), pd.DataFrame())
+    @live
+    def find_results(query: Query) -> None:
+        lst = fresh_listing()
+        ranked, excluded = recommend(lst, query, now) if not lst.empty else (pd.DataFrame(), pd.DataFrame())
 
-    if ranked.empty:
-        st.error("目前沒有符合條件、且抵達時仍有餘量的餐點。可以放寬預算或步行時間試試。")
-    else:
-        top = ranked.iloc[0]
-        st.success(f"**首選：{top['store_name']}的{top['item_name']}**　{fmt_price(top)}・"
-                   f"剩 {top['quantity']} 份・{fmt_eta(top['eta'])}・步行 {top['walk_minutes']} 分鐘")
-        st.dataframe(result_table(ranked), hide_index=True, use_container_width=True)
-        with st.expander("推薦分數怎麼算？"):
-            st.markdown("推薦分數 = 0.35 × 餘量充足度 + 0.25 × 價格 + 0.25 × 距離 + 0.15 × 資料新鮮度"
-                        f"（超過 {STALE_MINUTES} 分鐘未更新會標示「資料可能不準」）")
-            st.dataframe(ranked[["store_name", "item_name", "fit_availability", "fit_price", "fit_distance",
-                                 "fit_freshness", "score"]].rename(columns={
-                "store_name": "店家", "item_name": "餐點", "fit_availability": "餘量充足度",
-                "fit_price": "價格", "fit_distance": "距離", "fit_freshness": "資料新鮮度", "score": "總分"}),
-                hide_index=True, use_container_width=True)
+        if ranked.empty:
+            st.error("目前沒有符合條件、且抵達時仍有餘量的餐點。可以放寬預算或步行時間試試。")
+        else:
+            top = ranked.iloc[0]
+            st.success(f"**首選：{top['store_name']}的{top['item_name']}**　{fmt_price(top)}・"
+                       f"剩 {top['quantity']} 份・{fmt_eta(top['eta'])}・步行 {top['walk_minutes']} 分鐘")
+            st.dataframe(result_table(ranked), hide_index=True, width="stretch")
+            with st.expander("推薦分數怎麼算？"):
+                w = WEIGHTS
+                st.markdown(f"推薦分數 = {w['availability']} × 餘量充足度 + {w['price']} × 價格 + {w['distance']} × 距離"
+                            f" + {w['wait']} × 排隊等待 + {w['freshness']} × 資料新鮮度")
+                st.markdown(f"- **餘量充足度**以「走過去＋排隊後拿到餐點的時間」和預計售完時間比較\n"
+                            f"- **顧客回報**「快沒了」或只有 1 人說賣完：售完預測提前到 15 分鐘內；"
+                            f"{CONFIRM_REPORTERS} 人以上回報賣完：不推薦\n"
+                            f"- **排隊等待**＝回報的排隊人數 × 該類店家每位客人結帳時間；沒有回報時給 80 分\n"
+                            f"- **資料新鮮度**取店家更新與顧客回報中較新的一筆；超過 {STALE_MINUTES} 分鐘標示「資料可能不準」\n"
+                            f"- 顧客回報 {REPORT_MAX_AGE} 分鐘後失效，越舊權重越低；店家重新更新後，以店家資料為準")
+                st.dataframe(ranked[["store_name", "item_name", "fit_availability", "fit_price", "fit_distance",
+                                     "fit_wait", "fit_freshness", "score"]].rename(columns={
+                    "store_name": "店家", "item_name": "餐點", "fit_availability": "餘量充足度",
+                    "fit_price": "價格", "fit_distance": "距離", "fit_wait": "排隊等待", "fit_freshness": "資料新鮮度",
+                    "score": "總分"}),
+                    hide_index=True, width="stretch")
 
-    if not excluded.empty:
-        with st.expander(f"未推薦的餐點（{len(excluded)} 項）與原因"):
-            st.dataframe(pd.DataFrame({"店家": excluded["store_name"], "餐點": excluded["item_name"],
-                                       "原因": excluded["reason"]}), hide_index=True, use_container_width=True)
+        if not excluded.empty:
+            with st.expander(f"未推薦的餐點（{len(excluded)} 項）與原因"):
+                st.dataframe(pd.DataFrame({"店家": excluded["store_name"], "餐點": excluded["item_name"],
+                                           "原因": excluded["reason"]}), hide_index=True, width="stretch")
+
+    find_results(query)
+
+# ---------------------------------------------------------------------------
+# 顧客回報頁
+# ---------------------------------------------------------------------------
+
+with tab_report:
+    st.subheader("📣 我要回報：幫其他同學看一下現場")
+    st.caption(f"不用登入，也不蒐集個資；同一項目 {REPORT_COOLDOWN} 分鐘內只能回報一次。"
+               f"回報時間記為目前情境時間 {now:%H:%M}，{REPORT_MAX_AGE} 分鐘後失效。")
+    if msg := st.session_state.pop("report_msg", None):
+        (st.success if msg[0] else st.warning)(msg[1])
+
+    def send(store_id: str, item_id: str, kind: str, value: str) -> None:
+        st.session_state.report_msg = add_report(st.session_state.sid, store_id, item_id, kind, value, now)
+        st.rerun()
+
+    r_names = dict(zip(ds.stores["store_id"], ds.stores["store_name"]))
+    r_store = st.selectbox("你在哪一家店？", list(r_names), format_func=lambda s_: r_names[s_], key="r_store")
+
+    st.markdown("**現在排隊狀況**")
+    for col, (value, label) in zip(st.columns(len(CROWD_LABELS)), CROWD_LABELS.items()):
+        if col.button(f"{CROWD_ICONS[value]} {label}", key=f"crowd_{value}", width="stretch"):
+            send(r_store, "", "crowd", value)
+
+    r_items = ds.menu[ds.menu["store_id"] == r_store]
+    r_item_names = dict(zip(r_items["item_id"], r_items["item_name"]))
+    r_item = st.selectbox("哪一項餐點？", list(r_item_names), format_func=lambda i_: r_item_names[i_], key="r_item")
+    st.markdown("**這項餐點還有嗎？**")
+    for col, (value, label) in zip(st.columns(len(STOCK_LABELS)), STOCK_LABELS.items()):
+        if col.button(f"{STOCK_ICONS[value]} {label}", key=f"stock_{value}", width="stretch"):
+            send(r_store, r_item, "stock", value)
+
+    @live
+    def report_feed() -> None:
+        d, _ = load()
+        rep_ = d.reports
+        if not rep_.empty:
+            age = (now - pd.to_datetime(rep_["reported_at"])).dt.total_seconds() / 60
+            rep_ = rep_[(age >= 0) & (age <= REPORT_MAX_AGE)].sort_values("reported_at", ascending=False)
+        st.markdown(f"**最近 {REPORT_MAX_AGE} 分鐘的回報**")
+        if rep_.empty:
+            st.info("還沒有人回報，當第一個吧！")
+            return
+        names = dict(zip(d.menu["item_id"], d.menu["item_name"]))
+        st.dataframe(pd.DataFrame({
+            "時間": rep_["reported_at"].dt.strftime("%H:%M"),
+            "店家": rep_["store_id"].map(dict(zip(d.stores["store_id"], d.stores["store_name"]))),
+            "項目": rep_["item_id"].map(names).fillna("排隊人潮"),
+            "回報": [f"{STOCK_ICONS[v]} {STOCK_LABELS[v]}" if k == "stock" else f"{CROWD_ICONS[v]} {CROWD_LABELS[v]}"
+                     for k, v in zip(rep_["kind"], rep_["value"])],
+            "是你": (rep_["session_id"] == st.session_state.sid).map({True: "✔", False: ""}),
+        }).head(20), hide_index=True, width="stretch")
+
+    report_feed()
 
 # ---------------------------------------------------------------------------
 # 店家頁
@@ -188,7 +302,22 @@ with tab_store:
     cur = listing.set_index("item_id") if not listing.empty else pd.DataFrame(columns=["quantity", "discount_price"])
     items["current"] = items["item_id"].map(cur["quantity"]).fillna(0).astype(int)
     items["current_discount"] = items["item_id"].map(cur["discount_price"])
-    st.caption(f"更新時間會記為目前情境時間 {now:%H:%M}。")
+    st.caption(f"更新時間會記為目前情境時間 {now:%H:%M}。重新發布後，先前的顧客餘量回報就以你的資料為準。")
+
+    @live
+    def store_alerts(sid_: str) -> None:
+        lst = fresh_listing()
+        if lst.empty:
+            return
+        mine = lst[(lst["store_id"] == sid_) & lst["report_status"].isin(["low", "sold_out"])]
+        crowd = lst[lst["store_id"] == sid_].head(1)
+        if not mine.empty:
+            st.warning("**顧客回報**：" + "、".join(f"{r['item_name']} {fmt_report(r)}" for _, r in mine.iterrows())
+                       + "。建議拍照或手動確認一次。")
+        if not crowd.empty and pd.notna(crowd.iloc[0]["wait_min"]):
+            st.info(f"**顧客回報的排隊人潮**：{fmt_crowd(crowd.iloc[0])}")
+
+    store_alerts(store_id)
 
     mode = st.radio("更新方式", ["📷 拍照辨識", "✍️ 手動更新"], horizontal=True)
     sale = st.checkbox("全部套用 7 折出清（接近打烊時使用）")
@@ -258,12 +387,12 @@ with tab_store:
             if v["unknown"]:
                 st.warning("以下辨識結果對應不到菜單，已略過：" + "、".join(v["unknown"]))
             edited = st.data_editor(editor_frame(v["counts"]), column_config=columns, disabled=locked,
-                                    hide_index=True, use_container_width=True, key=f"ed_ai_{store_id}_{sale}")
+                                    hide_index=True, width="stretch", key=f"ed_ai_{store_id}_{sale}")
             if st.button("確認發布", type="primary"):
                 publish(edited, "photo_ai")
     else:
         edited = st.data_editor(editor_frame(None), column_config=columns, disabled=locked,
-                                hide_index=True, use_container_width=True, key=f"ed_manual_{store_id}_{sale}")
+                                hide_index=True, width="stretch", key=f"ed_manual_{store_id}_{sale}")
         if st.button("確認發布", type="primary"):
             publish(edited, "manual")
 
@@ -283,7 +412,7 @@ with tab_sale:
         sale_items = listing
     else:
         sale_items = listing[listing["discount_price"].notna() & (listing["quantity"] > 0)
-                             & (listing["close_at"] > now)]
+                             & (listing["close_at"] > now) & ~listing["customer_sold_out"]]
     if sale_items.empty:
         st.info("目前沒有出清中的餐點。可切換到「情境 C：接近打烊」，或在店家頁設定出清價。")
     else:
@@ -294,7 +423,9 @@ with tab_sale:
                 st.markdown(f"**{r['item_name']}**　🏷️ 省 {off}%")
                 st.markdown(f"{r['store_name']}・步行 {r['walk_minutes']} 分鐘")
                 st.markdown(f"~~{r['price']} 元~~ → **{r['discount_price']} 元**・剩 {r['quantity']} 份")
-                st.caption(f"{r['close_time']:%H:%M} 打烊・{fmt_eta(r['eta'])}")
+                st.caption(f"{r['close_time']:%H:%M} 打烊・{fmt_eta(r['eta'])}・排隊 {fmt_crowd(r)}")
+                if fmt_report(r) != "—":
+                    st.caption(f"顧客回報：{fmt_report(r)}")
         st.caption("出清餐點品質由店家依原本食安規範負責，平台不代為保證。")
 
 # ---------------------------------------------------------------------------
@@ -319,7 +450,7 @@ with tab_compare:
                 st.dataframe(pd.DataFrame({"店家": r_["store_name"], "餐點": r_["item_name"],
                                            "售完預測": r_["eta"].map(lambda e: "—" if pd.isna(e) else f"{e:%H:%M}"),
                                            "分數": r_["score"]}).head(5),
-                             hide_index=True, use_container_width=True)
+                             hide_index=True, width="stretch")
 
     st.markdown("**晴天 vs 雨天：午餐預計售完時間**")
     a, b = (results[k] for k in list(SCENARIOS)[:2])
@@ -331,11 +462,11 @@ with tab_compare:
             "剩餘": cmp["quantity"],
             "晴天售完": cmp["eta_a"].map(lambda e: "打烊前不會" if pd.isna(e) else f"{e:%H:%M}"),
             "雨天售完": cmp["eta_b"].map(lambda e: "打烊前不會" if pd.isna(e) else f"{e:%H:%M}"),
-        }), hide_index=True, use_container_width=True)
+        }), hide_index=True, width="stretch")
         st.caption("模擬資料設定：雨天時步行 4 分鐘內的店家銷售變快、較遠的店家變慢。")
 
     with st.expander("店家資料"):
         st.dataframe(ds.stores.assign(store_type=ds.stores["store_type"].map(STORE_TYPE_LABELS)).rename(columns={
             "store_id": "代碼", "store_name": "店名（虛構）", "store_type": "類型", "location": "位置",
             "walk_minutes": "步行（分）", "open_time": "營業開始", "close_time": "營業結束"}),
-            hide_index=True, use_container_width=True)
+            hide_index=True, width="stretch")

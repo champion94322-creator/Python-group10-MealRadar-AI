@@ -1,7 +1,7 @@
 """產生 MealRadar AI 的示範資料（全部為虛構店家／模擬數據）。
 
 執行：python generate_data.py
-會覆寫 data/ 底下的四個 CSV，可用來把示範資料重設回初始狀態。
+會覆寫 data/ 底下的五個 CSV（含模擬顧客回報），可用來把示範資料重設回初始狀態。
 """
 from __future__ import annotations
 
@@ -82,6 +82,24 @@ INVENTORY = [
     ("M016", "19:20", 3, "photo_ai", "77"),
     ("M017", "19:20", 4, "photo_ai", "38"),
     ("M018", "19:20", 2, "photo_ai", ""),
+]
+
+# 模擬顧客回報：(時間, 匿名代號, store_id, item_id, kind, value)；crowd 的 item_id 留空
+REPORTS = [
+    # 午餐 12:00
+    ("11:56", "demo01", "S001", "M001", "stock", "low"),       # 排骨便當：兩人說快沒了
+    ("11:58", "demo02", "S001", "M001", "stock", "low"),
+    ("11:57", "demo03", "S001", "", "crowd", "medium"),        # 小樹餐車排 6–10 人
+    ("11:59", "demo04", "S001", "", "crowd", "medium"),
+    ("11:55", "demo05", "S003", "", "crowd", "long"),          # 自助餐大排長龍
+    ("11:58", "demo06", "S002", "", "crowd", "none"),          # 便利商店不用排
+    ("11:54", "demo07", "S004", "M011", "stock", "plenty"),    # 店家 11:20 後沒更新，顧客補上
+    # 晚餐 19:30
+    ("19:24", "demo11", "S004", "M012", "stock", "sold_out"),  # 餛飩麵：兩人回報賣完 → 排除
+    ("19:26", "demo12", "S004", "M012", "stock", "sold_out"),
+    ("19:27", "demo13", "S003", "M009", "stock", "sold_out"),  # 素食餐盒：只有一人 → 僅提醒
+    ("19:25", "demo14", "S005", "", "crowd", "long"),          # 夜行餐車排很長
+    ("19:28", "demo15", "S005", "", "crowd", "medium"),
 ]
 
 MEAL_WINDOWS = [("11:00", "14:00"), ("17:00", "20:30")]
@@ -185,7 +203,11 @@ def main() -> None:
            [[item, qty, f"{DEMO_DATE.isoformat()} {hhmm}", src, disc]
             for item, hhmm, qty, src, disc in INVENTORY])
 
-    print(f"已產生示範資料於 {DATA_DIR}（{len(sales)} 筆銷售紀錄）")
+    _write(DATA_DIR / "customer_reports.csv",
+           ["reported_at", "session_id", "store_id", "item_id", "kind", "value"],
+           [[f"{DEMO_DATE.isoformat()} {hhmm}", *rest] for hhmm, *rest in REPORTS])
+
+    print(f"已產生示範資料於 {DATA_DIR}（{len(sales)} 筆銷售紀錄、{len(REPORTS)} 筆模擬顧客回報）")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+reported_at,session_id,store_id,item_id,kind,value
+2026-12-07 11:56,demo01,S001,M001,stock,low
+2026-12-07 11:58,demo02,S001,M001,stock,low
+2026-12-07 11:57,demo03,S001,,crowd,medium
+2026-12-07 11:59,demo04,S001,,crowd,medium
+2026-12-07 11:55,demo05,S003,,crowd,long
+2026-12-07 11:58,demo06,S002,,crowd,none
+2026-12-07 11:54,demo07,S004,M011,stock,plenty
+2026-12-07 19:24,demo11,S004,M012,stock,sold_out
+2026-12-07 19:26,demo12,S004,M012,stock,sold_out
+2026-12-07 19:27,demo13,S003,M009,stock,sold_out
+2026-12-07 19:25,demo14,S005,,crowd,long
+2026-12-07 19:28,demo15,S005,,crowd,medium
