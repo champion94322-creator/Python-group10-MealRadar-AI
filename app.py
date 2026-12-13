@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hmac
 import os
+import time as _time
 import uuid
 from datetime import date, datetime, time
 
@@ -15,7 +16,8 @@ from core import (CATEGORY_LABELS, CONFIRM_REPORTERS, CROWD_LABELS, DATA_DIR, RE
                   STALE_MINUTES, STOCK_LABELS, STORE_TYPE_LABELS, WEATHER_LABELS, WEIGHTS, Query, SellOutPredictor,
                   add_report, append_inventory, current_listing, load_all, parse_query, recommend)
 import trial_app
-from trial import DIET_OPTIONS, parse_diet
+from access import PasscodeGuard, client_ip, is_local_request
+from trial import DIET_OPTIONS, check_image, parse_diet
 from vision import backend_name, match_item, recognize
 
 st.set_page_config(page_title="MealRadar AI", page_icon="🍱", layout="wide")
@@ -37,24 +39,36 @@ st.session_state.setdefault("sid", uuid.uuid4().hex[:8])
 
 
 # ---------------------------------------------------------------------------
-# 通行碼：透過公開網址（Cloudflare 通道）或區網連進來時才需要；在筆電上用 localhost 打開不用
+# 通行碼：透過公開網址（ngrok 通道）連進來時需要；在筆電上直接用 localhost 打開不用
 # ---------------------------------------------------------------------------
 
 def _is_local() -> bool:
-    host = (st.context.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-    return host in ("localhost", "127.0.0.1", "::1")
+    return is_local_request(st.context.headers)
+
+
+@st.cache_resource
+def _guard() -> PasscodeGuard:
+    """全站共用一個計數器（所有連線共享），猜錯太多次就暫時鎖住。"""
+    return PasscodeGuard()
 
 
 PASSCODE = os.getenv("MEALRADAR_PASSCODE", "")  # 寫在 .env，vision 匯入時已讀入
 if PASSCODE and not _is_local() and not st.session_state.get("authed"):
     st.title("🍱 MealRadar AI")
+    ip = client_ip(st.context.headers)
     with st.form("passcode"):
         code = st.text_input("請輸入通行碼", type="password")
         if st.form_submit_button("進入", type="primary"):
-            if hmac.compare_digest(code.strip(), PASSCODE):
+            wait = _guard().wait_seconds(ip, _time.time())
+            if wait:
+                st.error(f"嘗試太多次，請 {wait // 60 + 1} 分鐘後再試")
+            elif hmac.compare_digest(code.strip(), PASSCODE):
+                _guard().success(ip)
                 st.session_state.authed = True
                 st.rerun()
-            st.error("通行碼不對")
+            else:
+                _guard().failure(ip, _time.time())
+                st.error("通行碼不對")
     st.stop()
 
 
@@ -69,7 +83,7 @@ if "diet" not in st.query_params:
         c1, c2 = st.columns(2)
         nopork = c1.checkbox("不吃豬")
         nobeef = c2.checkbox("不吃牛")
-        veg = st.radio("素食", ["不吃素", "蛋奶素", "全素"], horizontal=True)
+        veg = st.radio("飲食類型", ["葷食", "蛋奶素", "全素"], horizontal=True)
         nospicy = st.checkbox("不吃辣")
         st.caption("答案只存在這個網頁的網址裡，不會上傳或記錄到伺服器。把網頁加到手機主畫面，下次就不用再填。")
         if st.form_submit_button("開始使用", type="primary"):
@@ -85,7 +99,11 @@ MODES = ["📍 實測模式（真實店家）", "🎬 示範模式（虛構店�
 with st.sidebar:
     st.title("🍱 MealRadar AI")
     st.caption("現在哪裡不用等、還有沒有得吃")
-    mode = st.radio("模式", MODES, key="mode")
+    if _is_local():
+        mode = st.radio("模式", MODES, key="mode")
+    else:
+        # 示範模式會改寫報告用的示範資料，只開放在筆電上操作；公開網址只提供實測模式
+        mode = MODES[0]
     st.caption("飲食限制：" + ("、".join(DIET_OPTIONS[x] for x in sorted(DIET)) or "無"))
     if st.button("重新填寫飲食問卷"):
         del st.query_params["diet"]
@@ -98,7 +116,7 @@ with st.sidebar:
     st.divider()
 
 if mode == MODES[0]:
-    trial_app.render(st.session_state.sid, DIET, st.session_state.get("live", True))
+    trial_app.render(st.session_state.sid, DIET, st.session_state.get("live", True), local=_is_local())
     st.stop()
 
 
@@ -429,7 +447,10 @@ with tab_store:
 
     if mode.startswith("📷"):
         photo = st.file_uploader("上傳餐檯照片（只拍餐點，不拍人臉）", type=["jpg", "jpeg", "png"])
-        if photo and st.button("AI 辨識", type="primary"):
+        photo_problem = check_image(photo.getvalue()) if photo else None
+        if photo_problem:
+            st.warning(photo_problem)
+        if photo and not photo_problem and st.button("AI 辨識", type="primary"):
             with st.spinner("辨識中…"):
                 result, how = recognize(photo.getvalue(), photo.type, dict(zip(items["item_name"], items["current"])))
             matched, unknown = {}, []
@@ -443,7 +464,7 @@ with tab_store:
 
         v = st.session_state.get("vision")
         if v and v["store_id"] == store_id:
-            if photo:
+            if photo and not photo_problem:
                 st.image(photo, width=320)
             st.info(f"辨識來源：{v['how']}。請逐項確認或修正份數，**按下「確認發布」前不會寫入資料**。")
             if v["unknown"]:

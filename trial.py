@@ -404,10 +404,39 @@ def _detector():
     return _face_detector
 
 
+MAX_UPLOAD_MB = 10            # 和 .streamlit/config.toml 的 server.maxUploadSize 一致
+MAX_PIXELS = 40_000_000       # 4000 萬像素；手機照片約 1200 萬
+ALLOWED_FORMATS = {"JPEG", "PNG"}
+
+
+def check_image(image_bytes: bytes) -> str | None:
+    """處理照片前的安全檢查：只讀檔頭，不解碼整張圖。沒問題回傳 None，否則回傳給使用者看的原因。
+
+    防止「解壓縮炸彈」：檔案很小，但解開後有好幾億像素，會把伺服器記憶體塞爆。
+    """
+    from io import BytesIO
+
+    from PIL import Image
+    if len(image_bytes) > MAX_UPLOAD_MB * 1024 * 1024:
+        return f"照片太大，請小於 {MAX_UPLOAD_MB} MB"
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:   # 只讀檔頭
+            fmt, (w, h) = img.format, img.size
+    except Exception:  # noqa: BLE001 — 讀不出來（壞檔、偽裝成圖片的檔案、超大炸彈）一律拒絕
+        return "無法讀取這張照片，請換一張 JPG 或 PNG"
+    if fmt not in ALLOWED_FORMATS:
+        return "只接受 JPG 或 PNG 照片"
+    if w * h > MAX_PIXELS:
+        return "照片解析度太高，請用手機一般拍照模式重拍"
+    return None
+
+
 def blur_faces(image_bytes: bytes, max_side: int = 1280) -> tuple[bytes, int]:
     """回傳 (模糊後的 JPEG, 偵測到的人臉數)。重新編碼也會去掉 EXIF（含 GPS）。失敗時拋出例外。"""
     import cv2
     import numpy as np
+    if (problem := check_image(image_bytes)) is not None:
+        raise ValueError(problem)
     img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("無法讀取照片")
@@ -427,6 +456,21 @@ def blur_faces(image_bytes: bytes, max_side: int = 1280) -> tuple[bytes, int]:
     if not ok:
         raise ValueError("照片編碼失敗")
     return buf.tobytes(), len(faces)
+
+
+def prepare_photo(image_bytes: bytes) -> tuple[bytes | None, int, str | None]:
+    """送給 AI 之前的唯一入口：回傳 (模糊人臉後的 JPEG, 人臉數, 問題說明)。
+
+    任何一步失敗都回傳 (None, 0, 原因)，原圖絕對不會送出去：
+    原圖可能有清楚的人臉和 GPS 定位，送到第三方（OpenRouter）就違反我們的隱私承諾。
+    """
+    if (problem := check_image(image_bytes)) is not None:
+        return None, 0, problem
+    try:
+        jpeg, faces = blur_faces(image_bytes)
+    except Exception:  # noqa: BLE001
+        return None, 0, "照片處理失敗（無法模糊人臉），為了保護隱私不會送出。請改用上面的按鈕回報"
+    return jpeg, faces, None
 
 
 def save_photo(jpeg: bytes, photo_dir: Path = PHOTO_DIR) -> str:

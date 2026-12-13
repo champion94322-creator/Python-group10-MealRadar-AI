@@ -18,21 +18,37 @@ def pick_building() -> str | None:
     b = st.selectbox("🧪 你現在在哪棟大樓？選了就改用「總用餐時長」排序", options, key="f_building")
     if b == options[0]:
         return None
-    st.caption(f"總用餐時長＝走路＋排隊＋等餐。{F.walk_source_text(walk, b)}；等餐時間也是推估。")
+    st.caption(f"總用餐時長＝走路＋排隊＋等餐。{F.walk_source_text(walk, b)}；等餐時間也是推估。"
+               "每家店都有「🗺️ Google 地圖」連結，可以對照 Google 估的步行時間。")
     return b
+
+
+def road_banner(now) -> None:
+    status = F.road_status(F.load_road(), now)
+    if not status:
+        st.caption("🚦 路況：最近 30 分鐘沒有人回報")
+        return
+    st.caption("🚦 路況：" + "　".join(
+        f"{F.ROAD_SEGMENTS[k]} {F.ROAD_ICONS[v['value']]} {F.ROAD_LABELS[v['value']]}（{v['count']} 人・{v['age']} 分前）"
+        for k, v in status.items()))
 
 
 def apply_total_time(ov: pd.DataFrame, building: str | None, now) -> pd.DataFrame:
     if not building:
         return ov
-    return F.total_time(ov, F.load_walk(), building, now)
+    out = F.total_time(ov, F.load_walk(), building, now, F.road_status(F.load_road(), now))
+    out["maps_url"] = [F.maps_walk_url(building, r) for _, r in out.iterrows()]
+    return out
 
 
 def card_extras(d: T.TrialData, r: pd.Series, now) -> None:
     lines = []
     if "total_min" in r and pd.notna(r.get("total_min")):
-        lines.append(f"🚶 走路 {r['walk_min']:.0f} ＋ ⏱️ 排隊 {r['wait_min']:.0f} ＋ 🍳 等餐 {r['prep_min']:.0f} "
+        road = f"（路況 ×{r['walk_factor']:.2f}）" if r["walk_factor"] != 1 else ""
+        lines.append(f"🚶 走路 {r['walk_min']:.0f}{road} ＋ ⏱️ 排隊 {r['wait_min']:.0f} ＋ 🍳 等餐 {r['prep_min']:.0f} "
                      f"＝ **約 {r['total_min']:.0f} 分鐘**，{r['ready_at']:%H:%M} 左右拿到餐")
+    if "maps_url" in r and r.get("maps_url"):
+        lines.append(f"[🗺️ 在 Google 地圖看步行路線]({r['maps_url']})")
     store = d.stores[d.stores["store_id"] == r["store_id"]].iloc[0]
     fc = F.forecast(d, store, now)
     parts = []
@@ -134,33 +150,56 @@ def dashboard_tab(data: T.TrialData) -> None:
 # 4. 回報等級與頭貼
 # ---------------------------------------------------------------------------
 
-def avatar(sid: str) -> str:
-    return st.session_state.get("f_avatar", "🙂")
+def road_report_section(sid: str, now) -> None:
+    """路況回報：走過來的路上順不順。"""
+    with st.container(border=True):
+        st.markdown("**🧪 🚦 走過來的路上順不順？**")
+        if msg := st.session_state.pop("f_road_msg", None):
+            (st.success if msg[0] else st.warning)(msg[1])
+        seg = st.radio("哪一段路", list(F.ROAD_SEGMENTS), format_func=F.ROAD_SEGMENTS.get, horizontal=True,
+                       key="f_road_seg")
+        for col, (v, label) in zip(st.columns(len(F.ROAD_LABELS)), F.ROAD_LABELS.items()):
+            if col.button(f"{F.ROAD_ICONS[v]} {label}", key=f"f_road_{v}", width="stretch"):
+                st.session_state.f_road_msg = F.add_road_report(sid, seg, v, now)
+                st.rerun()
+        st.caption("路況會調整「總用餐時長」裡的走路時間（人多 ×1.15、很擠 ×1.3、下雨 ×1.2，皆為推估）。")
+
+
+def avatar(sid: str, reports: pd.DataFrame | None = None) -> str:
+    """回報列表裡顯示的等級徽章。"""
+    if reports is None:
+        return "✔"
+    return F.tier_of(F.accuracy_stats(reports, sid))["badge"]
 
 
 def level_section(sid: str, reports: pd.DataFrame) -> None:
-    count = F.report_count(reports, sid)
-    lv = F.level_of(count)
+    stats = F.accuracy_stats(reports, sid)
+    tier = F.tier_of(stats)
     with st.container(border=True):
+        character = st.session_state.get("f_char", "onigiri")
+        if character not in tier["characters"]:
+            character = "onigiri"
+        frame = min(st.session_state.get("f_frame", tier["index"]), tier["index"])
         c1, c2 = st.columns([1, 4])
-        img = st.session_state.get("f_avatar_img")
-        if img and lv["upload"]:
-            c1.image(img, width=64)
+        c1.markdown(F.avatar_svg(character, frame), unsafe_allow_html=True)   # 固定的 SVG，不含使用者輸入
+        acc = "還沒有可比對的回報" if stats["accuracy"] is None else \
+            f"{stats['accuracy']:.0%}（{stats['matched']}/{stats['checked']} 次和別人相符）"
+        c2.markdown(f"**🧪 {tier['badge']} {tier['name']}**　回報 {stats['count']} 次・準確率 {acc}")
+        c2.caption(tier["next_hint"] or "已經是最高等級 💎")
+
+        if tier["index"] == 0:
+            st.caption("新手只能使用預設的飯糰頭貼。回報 5 次升到銅雷達，就能換便當、拉麵、三明治。")
         else:
-            c1.markdown(f"<div style='font-size:48px'>{avatar(sid)}</div>", unsafe_allow_html=True)
-        c2.markdown(f"**🧪 {lv['name']}**　已回報 {count} 次")
-        c2.progress(lv["progress"], text=(f"再回報 {lv['to_next']} 次升到 {lv['next_name']}" if lv["next_name"]
-                                          else "已經是最高等級"))
-        current = st.session_state.get("f_avatar", "🙂")
-        if current not in lv["avatars"]:
-            current = "🙂"
-        st.session_state.f_avatar = st.radio("選擇頭貼", lv["avatars"], index=lv["avatars"].index(current),
-                                             horizontal=True, key="f_avatar_pick")
-        if lv["upload"]:
-            up = st.file_uploader("最高等級：上傳自己的頭貼", type=["jpg", "jpeg", "png"], key="f_avatar_up")
-            if up:
-                st.session_state.f_avatar_img = up.getvalue()
-        else:
-            st.caption("升到 Lv4 就能上傳自己的頭貼。")
-        st.caption("⚠️ 目前沒有登入系統，等級只在這次開啟網頁期間有效；上傳的頭貼只存在你的瀏覽階段，不會存到伺服器。"
-                   "正式版需要登入系統與資安防護，才能保存等級。")
+            a, b = st.columns(2)
+            st.session_state.f_char = a.selectbox("頭貼角色", tier["characters"], format_func=F.CHARACTERS.get,
+                                                  index=tier["characters"].index(character), key="f_char_pick")
+            st.session_state.f_frame = b.selectbox("外框", list(range(tier["index"] + 1)),
+                                                   format_func=lambda i: tier["frame_names"][i],
+                                                   index=frame, key="f_frame_pick")
+        with st.expander("等級怎麼算？"):
+            st.markdown("\n".join(
+                f"- {b} **{n}**：回報 {c} 次" + (f"，至少 {k} 次能和別人比對、準確率 {a:.0%} 以上" if a else "")
+                for n, b, c, k, a, _, _ in F.TIERS))
+            st.caption(f"準確率：你回報的前後 {F.MATCH_WINDOW} 分鐘內，有別人回報同一家店的同一個項目，"
+                       "就拿來比對；答案相同或只差一級算相符。沒人可以比對的回報不算對也不算錯。")
+        st.caption("⚠️ 目前沒有登入系統，等級只在這次開啟網頁期間有效。正式版需要登入系統與資安防護，才能保存等級。")

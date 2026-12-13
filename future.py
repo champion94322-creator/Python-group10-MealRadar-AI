@@ -35,11 +35,17 @@ def buildings(walk: pd.DataFrame) -> list[str]:
     return list(dict.fromkeys(walk["building"]))
 
 
-def total_time(ov: pd.DataFrame, walk: pd.DataFrame, building: str, now: datetime) -> pd.DataFrame:
-    """在總覽表加上 walk_min、prep_min、total_min、ready_at；依總時長排序（有開的店在前）。"""
+def total_time(ov: pd.DataFrame, walk: pd.DataFrame, building: str, now: datetime,
+               road: dict[str, dict] | None = None) -> pd.DataFrame:
+    """在總覽表加上 walk_min、prep_min、total_min、ready_at；依總時長排序（有開的店在前）。
+
+    road＝各段路況（road_status 的結果），有的話會依路況調整走路時間。
+    """
     w = walk[walk["building"] == building].set_index("store_id")["minutes"]
     out = ov.copy()
-    out["walk_min"] = out["store_id"].map(w)
+    out["walk_base"] = out["store_id"].map(w)
+    out["walk_factor"] = [walk_factor(a, road or {}) for a in out["area"]] if "area" in out else 1.0
+    out["walk_min"] = (out["walk_base"] * out["walk_factor"]).round(1)
     out["prep_min"] = out["store_type"].map(PREP_MINUTES).fillna(5)
     wait = out["wait_min"].astype(float)
     out["total_min"] = out["walk_min"] + wait + out["prep_min"]
@@ -54,6 +60,85 @@ def walk_source_text(walk: pd.DataFrame, building: str) -> str:
     if src <= {"measured"}:
         return "步行時間為實際走過的紀錄"
     return "步行時間目前為推估，待組員實際走一次後更新"
+
+
+# Google 地圖步行路線連結（一般網址，不需要 API 金鑰）
+BUILDING_QUERY = {"管理學院": "國立中央大學 管理學院", "總圖書館": "國立中央大學 總圖書館",
+                  "工學院": "國立中央大學 工程一館", "理學院": "國立中央大學 科學一館"}
+
+
+def maps_walk_url(building: str, store: pd.Series | dict) -> str:
+    from urllib.parse import urlencode
+    origin = BUILDING_QUERY.get(building, f"國立中央大學 {building}")
+    loc = str(store["location"]).split("（")[0]
+    dest = f"{store['store_name']} {loc} 中壢區" if store["area"] == "後門" else f"國立中央大學 {store['store_name']}"
+    return "https://www.google.com/maps/dir/?" + urlencode(
+        {"api": 1, "origin": origin, "destination": dest, "travelmode": "walking"})
+
+
+# ---------------------------------------------------------------------------
+# 路況回報：走過去的路上順不順，會影響走路時間
+# ---------------------------------------------------------------------------
+
+ROAD_FILE = "road_reports.csv"
+ROAD_SEGMENTS = {"campus_gate": "校內 → 後門", "cross_road": "後門過中央路"}
+ROAD_LABELS = {"smooth": "順暢", "busy": "人多", "jammed": "很擠", "rain": "下雨"}
+ROAD_ICONS = {"smooth": "🟢", "busy": "🟡", "jammed": "🔴", "rain": "🌧️"}
+# 走路時間要乘上的倍率（推估值，待實測調整）
+ROAD_FACTOR = {"smooth": 1.0, "busy": 1.15, "jammed": 1.3, "rain": 1.2}
+# 每個區域的店，走過去會經過哪幾段路
+AREA_SEGMENTS = {"後門": ["campus_gate", "cross_road"], "校內": []}
+
+
+def load_road(data_dir=T.TRIAL_DIR, file: str = ROAD_FILE) -> pd.DataFrame:
+    df = T._read(data_dir / file, ["reported_at", "session_id", "segment", "value"])
+    df["reported_at"] = pd.to_datetime(df["reported_at"], format=T.TIME_FMT, errors="coerce")
+    df = df.dropna(subset=["reported_at"])
+    return df[df["segment"].isin(ROAD_SEGMENTS) & df["value"].isin(ROAD_LABELS)].reset_index(drop=True)
+
+
+def add_road_report(session_id: str, segment: str, value: str, at: datetime,
+                    data_dir=T.TRIAL_DIR, file: str = ROAD_FILE) -> tuple[bool, str]:
+    import csv
+    if segment not in ROAD_SEGMENTS or value not in ROAD_LABELS:
+        return False, "回報內容不正確"
+    old = load_road(data_dir, file)
+    mine = old[(old["session_id"] == session_id) & (old["segment"] == segment)]
+    if ((at - mine["reported_at"]) < pd.Timedelta(minutes=T.REPORT_COOLDOWN)).any():
+        return False, f"你在 {T.REPORT_COOLDOWN} 分鐘內回報過這段路了"
+    path = data_dir / file
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["reported_at", "session_id", "segment", "value"])
+        w.writerow([at.strftime(T.TIME_FMT), session_id, segment, value])
+    return True, "謝謝回報路況！"
+
+
+def road_status(road: pd.DataFrame, now: datetime) -> dict[str, dict]:
+    """每段路的結論（和其他回報一樣：30 分鐘失效、越新越重要、每人只算最新一筆）。"""
+    df = road.rename(columns={"segment": "store_id"}).assign(target="", kind="road", people=None, photo="")
+    active = T._active(df, "road", now)
+    out = {}
+    for seg, g in active.groupby("store_id"):
+        w = g.groupby("value")["weight"].sum()
+        value = max(w.index, key=lambda v: (round(w[v], 6), ROAD_FACTOR[v]))
+        support = g[g["value"] == value]
+        out[seg] = {"value": value, "count": len(support), "age": int(support["age"].min())}
+    return out
+
+
+def walk_factor(area: str, status: dict[str, dict]) -> float:
+    """依路況調整走路時間；有人回報下雨，所有店都算慢一點。"""
+    factor = 1.0
+    for seg in AREA_SEGMENTS.get(area, []):
+        if seg in status:
+            factor *= ROAD_FACTOR[status[seg]["value"]]
+    if area not in AREA_SEGMENTS or not AREA_SEGMENTS[area]:
+        if any(v["value"] == "rain" for v in status.values()):
+            factor *= ROAD_FACTOR["rain"]
+    return factor
 
 
 # ---------------------------------------------------------------------------
@@ -224,26 +309,94 @@ def prep_advice(by_period: pd.DataFrame) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 4. 回報等級與頭貼
+# 4. 回報等級與頭貼：看「回報次數」也看「準確率」
 # ---------------------------------------------------------------------------
 
-# (最少回報數, 等級名稱, 可用頭貼, 可以自己上傳)
-LEVELS = [
-    (0, "Lv1 新手回報員", ["🙂"], False),
-    (5, "Lv2 熱心同學", ["🙂", "😋", "🍙", "🍱", "🥪", "🍜"], False),
-    (15, "Lv3 排隊偵探", ["🙂", "😋", "🍙", "🍱", "🥪", "🍜", "🕵️", "🦉", "🐿️", "🚀"], False),
-    (30, "Lv4 MealRadar 大使", ["🙂", "😋", "🍙", "🍱", "🥪", "🍜", "🕵️", "🦉", "🐿️", "🚀", "👑", "🌟"], True),
+MATCH_WINDOW = 15  # 分鐘：前後 15 分鐘內有別人回報同一個項目，才拿來比對
+
+# 各種回報的嚴重程度，差一級以內算吻合（例如「排 1–5 人」和「排 6–10 人」）
+_ORDER = {"crowd": {"none": 0, "short": 1, "medium": 2, "long": 3},
+          "shelf": {"plenty": 0, "few": 1, "empty": 2},
+          "stock": {"plenty": 0, "low": 1, "sold_out": 2}}
+
+
+def accuracy_stats(reports: pd.DataFrame, session_id: str, window: int = MATCH_WINDOW) -> dict:
+    """回傳 {count 回報數, checked 可比對數, matched 吻合數, accuracy 準確率或 None}。
+
+    可比對＝前後 window 分鐘內，有「別人」回報同一家店、同一個項目；
+    吻合＝和那些人多數的答案相同或只差一級。沒人可比對的回報不算對也不算錯。
+    """
+    mine = reports[reports["session_id"] == session_id]
+    others = reports[reports["session_id"] != session_id]
+    checked = matched = 0
+    for r in mine.itertuples():
+        near = others[(others["store_id"] == r.store_id) & (others["target"] == r.target)
+                      & (others["kind"] == r.kind)
+                      & ((others["reported_at"] - r.reported_at).abs() <= pd.Timedelta(minutes=window))]
+        if near.empty:
+            continue
+        order = _ORDER[r.kind]
+        consensus = near["value"].map(order).median()
+        checked += 1
+        matched += abs(order[r.value] - consensus) <= 1
+    return {"count": len(mine), "checked": checked, "matched": matched,
+            "accuracy": matched / checked if checked else None}
+
+
+# (名稱, 徽章, 最少回報數, 最少可比對數, 最低準確率, 頭貼外框顏色, 外框寬度)
+TIERS = [
+    ("新手雷達", "🔰", 0, 0, 0.0, "#9aa0a6", 3),
+    ("銅雷達", "🥉", 5, 0, 0.0, "#b0703c", 4),
+    ("銀雷達", "🥈", 15, 3, 0.70, "#a9b4c2", 5),
+    ("金雷達", "🥇", 30, 5, 0.80, "#e0b43a", 6),
+    ("鑽石雷達", "💎", 60, 10, 0.90, "#5ec8f2", 7),
 ]
+# 我們設計的頭貼角色；新手只能用預設的飯糰
+CHARACTERS = {"onigiri": "飯糰", "bento": "便當", "ramen": "拉麵", "sandwich": "三明治"}
 
 
-def report_count(reports: pd.DataFrame, session_id: str) -> int:
-    return int((reports["session_id"] == session_id).sum())
+def tier_of(stats: dict) -> dict:
+    """依回報數與準確率決定等級；準確率還沒有足夠的比對資料時，最多只能到銅雷達。"""
+    idx = 0
+    for i, (_, _, need, need_checked, need_acc, _, _) in enumerate(TIERS):
+        acc_ok = need_acc == 0 or (stats["checked"] >= need_checked and (stats["accuracy"] or 0) >= need_acc)
+        if stats["count"] >= need and acc_ok:
+            idx = i
+    name, badge, *_ = TIERS[idx]
+    nxt = TIERS[idx + 1] if idx + 1 < len(TIERS) else None
+    hint = None
+    if nxt:
+        parts = []
+        if stats["count"] < nxt[2]:
+            parts.append(f"再回報 {nxt[2] - stats['count']} 次")
+        if nxt[4] and stats["checked"] < nxt[3]:
+            parts.append(f"再累積 {nxt[3] - stats['checked']} 次能和別人比對的回報")
+        if nxt[4] and (stats["accuracy"] or 0) < nxt[4]:
+            parts.append(f"準確率達到 {nxt[4]:.0%}")
+        hint = f"升到{nxt[1]} {nxt[0]}：" + "、".join(parts)
+    return {"index": idx, "name": name, "badge": badge, "next_hint": hint,
+            "frames": [t[5] for t in TIERS[:idx + 1]], "frame_names": [t[0] for t in TIERS[:idx + 1]],
+            "characters": ["onigiri"] if idx == 0 else list(CHARACTERS)}
 
 
-def level_of(count: int) -> dict:
-    idx = max(i for i, lv in enumerate(LEVELS) if count >= lv[0])
-    need, name, avatars, upload = LEVELS[idx]
-    nxt = LEVELS[idx + 1] if idx + 1 < len(LEVELS) else None
-    return {"index": idx, "name": name, "avatars": avatars, "upload": upload,
-            "next_name": nxt[1] if nxt else None, "to_next": nxt[0] - count if nxt else 0,
-            "progress": 1.0 if not nxt else (count - need) / (nxt[0] - need)}
+def avatar_svg(character: str, tier_index: int, size: int = 72) -> str:
+    """我們自己設計的頭貼（純 SVG，不用外部圖片）：外框顏色代表等級，中間是食物角色加雷達波。"""
+    color, width = TIERS[tier_index][5], TIERS[tier_index][6]
+    face = ('<circle cx="31" cy="40" r="2.4" fill="#333"/><circle cx="41" cy="40" r="2.4" fill="#333"/>'
+            '<path d="M31 46 q5 4 10 0" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round"/>')
+    body = {
+        "onigiri": '<path d="M36 16 L58 54 Q36 62 14 54 Z" fill="#fff" stroke="#ddd" stroke-width="1.5" '
+                   'stroke-linejoin="round"/><rect x="25" y="47" width="22" height="11" rx="2" fill="#2f4f3a"/>',
+        "bento": '<rect x="14" y="24" width="44" height="34" rx="6" fill="#c0392b"/>'
+                 '<rect x="18" y="28" width="36" height="26" rx="4" fill="#fdf2e9"/>'
+                 '<circle cx="47" cy="34" r="4" fill="#f5b041"/>',
+        "ramen": '<path d="M12 36 h48 q-2 22 -24 22 q-22 0 -24 -22 z" fill="#e67e22"/>'
+                 '<path d="M18 36 q6 -8 12 0 q6 -8 12 0 q6 -8 12 0" stroke="#f9e79f" stroke-width="3" fill="none"/>',
+        "sandwich": '<path d="M12 52 L36 22 L60 52 Z" fill="#f5cba7" stroke="#d68910" stroke-width="2" '
+                    'stroke-linejoin="round"/><path d="M18 46 h36" stroke="#58d68d" stroke-width="4"/>',
+    }[character]
+    waves = (f'<path d="M50 14 q6 4 6 10" stroke="{color}" stroke-width="2.5" fill="none" stroke-linecap="round"/>'
+             f'<path d="M54 8 q10 6 10 16" stroke="{color}" stroke-width="2.5" fill="none" stroke-linecap="round"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 72 72">'
+            f'<circle cx="36" cy="36" r="{34 - width / 2}" fill="#fff8e7" stroke="{color}" stroke-width="{width}"/>'
+            f'{body}{face}{waves}</svg>')

@@ -232,3 +232,4 @@ __marimo__/
 
 # 本機工具（ngrok 執行檔），不上傳
 tools/
+data/trial/road_reports.csv

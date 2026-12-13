@@ -41,12 +41,19 @@ def _crowd_level(people: float) -> str:
     return "long"
 
 
-def render(sid: str, diet: set[str], live_on: bool) -> None:
+def render(sid: str, diet: set[str], live_on: bool, local: bool = False) -> None:
+    """local＝在筆電上直接打開。示範時間會寫入報告用的示範檔，只開放給筆電，避免透過公開網址被弄亂。"""
     live = st.fragment(run_every=REFRESH_SECONDS if live_on else None)
 
     with st.sidebar:
-        demo_time = st.toggle(f"使用示範時間（{T.DEMO_NOW:%m/%d} 週一 {T.DEMO_NOW:%H:%M}）", key="trial_demo",
-                              help="報告時中午已過，可切到這裡展示午餐尖峰的畫面；回報會寫進另一個示範檔，不影響實測資料")
+        demo_time = False
+        if local:
+            demo_time = st.toggle(f"使用示範時間（{T.DEMO_NOW:%m/%d} 週一 {T.DEMO_NOW:%H:%M}）", key="trial_demo",
+                                  help="報告時中午已過，可切到這裡展示午餐尖峰的畫面；回報會寫進另一個示範檔，不影響實測資料。"
+                                       "只有在筆電上打開才看得到這個開關")
+            if demo_time and st.button("重設示範資料", help="清掉示範時間裡新送出的回報，恢復成原本的示範內容"):
+                T.write_demo_reports()
+                st.rerun()
         st.caption(f"拍照辨識：{backend_name()}")
         future_on = st.toggle("🧪 測試中的新功能", value=False, key="future_on",
                               help="總用餐時長、10／20 分鐘後人潮預測、店家數據後台、回報等級與頭貼。尚未實測，數字多為推估")
@@ -85,6 +92,7 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
             d, n = data_(), now_()
             ov = T.store_overview(d, n, diet)
             if future_on:
+                FA.road_banner(n)
                 ov = FA.apply_total_time(ov, building, n)
             st.subheader(f"現在哪裡不用等　🕒 {n:%m/%d}（{T.WEEKDAY_LABELS[n.weekday()]}）{n:%H:%M}")
             if diet:
@@ -113,6 +121,7 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
     with tab_report:
         if future_on:
             FA.level_section(sid, data.reports)
+            FA.road_report_section(sid, now)
         _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, future_on)
 
     # -----------------------------------------------------------------------
@@ -274,36 +283,29 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, futu
         wait = T.SESSION_PHOTO_COOLDOWN * 60 - (_time.time() - last)
         if wait > 0:
             st.warning(f"每 {T.SESSION_PHOTO_COOLDOWN} 分鐘只能辨識 1 張，請再等 {wait / 60:.0f} 分鐘，或先用上面的按鈕回報。")
+        elif (prepared := T.prepare_photo(photo.getvalue()))[2] is not None:
+            st.warning(prepared[2])   # 照片不合格或模糊失敗：不送 AI、不扣額度
         elif not T.use_quota(now.date()):
             st.warning(f"今天全站的照片辨識額度（{T.DAILY_PHOTO_LIMIT} 張）已用完，請用上面的按鈕回報。")
         else:
             st.session_state.t_last_photo = _time.time()
-            raw = photo.getvalue()
-            try:
-                jpeg, faces = T.blur_faces(raw)
-                blurred_ok = True
-            except Exception:  # noqa: BLE001 — 模糊失敗就不存照片，只用來算人數
-                jpeg, faces, blurred_ok = raw, 0, False
-            mime = "image/jpeg" if blurred_ok else photo.type
+            jpeg, faces, _ = prepared   # 只有模糊後的照片會送出
             with st.spinner("AI 分析中…"):
                 if kind == "排隊人潮":
-                    result, how = analyze_crowd(jpeg, mime)
+                    result, how = analyze_crowd(jpeg, "image/jpeg")
                 else:
-                    result, how = analyze_shelf(jpeg, mime, T.SHELVES)
+                    result, how = analyze_shelf(jpeg, "image/jpeg", T.SHELVES)
             st.session_state.t_photo = {"store_id": store_id, "kind": kind, "result": result, "how": how,
-                                        "jpeg": jpeg if blurred_ok else None, "faces": faces}
+                                        "jpeg": jpeg, "faces": faces}
 
     res = st.session_state.get("t_photo")
     if res and res["store_id"] == store_id:
-        if res["jpeg"]:
-            st.image(res["jpeg"], width=260, caption=f"模糊後的照片（偵測到 {res['faces']} 張臉）")
-        else:
-            st.caption("⚠️ 人臉模糊化失敗，這張照片只用來估算，不會存下來。")
+        st.image(res["jpeg"], width=260, caption=f"模糊後的照片（偵測到 {res['faces']} 張臉）")
         st.info(f"辨識來源：{res['how']}。{res['result'].get('note', '')}　請確認或修改後再送出。")
         if res["kind"] == "排隊人潮":
             people = st.number_input("排隊人數", 0, 60, int(res["result"]["people"]), key="t_people")
             if st.button("確認送出", type="primary"):
-                name = T.save_photo(res["jpeg"]) if res["jpeg"] else ""
+                name = T.save_photo(res["jpeg"])
                 st.session_state.pop("t_photo")
                 send(store_id, "", "crowd", _crowd_level(people), people, name)
         else:
@@ -314,7 +316,7 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, futu
                 picked[k] = st.selectbox(name, choices, index=choices.index(default), key=f"t_sh_{k}",
                                          format_func=lambda v: "不回報" if v == "skip" else T.SHELF_LABELS[v])
             if st.button("確認送出", type="primary"):
-                name = T.save_photo(res["jpeg"]) if res["jpeg"] else ""
+                name = T.save_photo(res["jpeg"])
                 msgs = [T.add_report(sid, store_id, k, "shelf", v, now, None, name, reports_file)
                         for k, v in picked.items() if v != "skip"]
                 st.session_state.pop("t_photo")
@@ -350,7 +352,7 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, futu
             "店家": rep["store_id"].map(snames),
             "項目": [inames.get(t, "排隊人潮") if t else "排隊人潮" for t in rep["target"]],
             "回報": [what(r) for _, r in rep.iterrows()],
-            "是你": (rep["session_id"] == sid).map({True: FA.avatar(sid) if future_on else "✔", False: ""}),
+            "是你": (rep["session_id"] == sid).map({True: FA.avatar(sid, d.reports) if future_on else "✔", False: ""}),
         }).head(20), hide_index=True, width="stretch")
 
     feed()

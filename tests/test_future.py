@@ -102,14 +102,86 @@ def test_dashboard_empty_store(empty):
     assert F.crowd_by_period(empty.reports, F.load_calendar(), "T09").empty
 
 
-@pytest.mark.parametrize("count,name,upload", [(0, "Lv1", False), (4, "Lv1", False), (5, "Lv2", False),
-                                               (15, "Lv3", False), (30, "Lv4", True), (99, "Lv4", True)])
-def test_levels(count, name, upload):
-    lv = F.level_of(count)
-    assert lv["name"].startswith(name) and lv["upload"] is upload
-    assert 0 <= lv["progress"] <= 1
+def _reports(rows):
+    """rows：(幾分鐘, 匿名代號, 店家, 項目, 種類, 值)"""
+    base = datetime(2026, 12, 14, 12, 0)
+    return pd.DataFrame([{"reported_at": base + pd.Timedelta(minutes=m), "session_id": s, "store_id": st,
+                          "target": t, "kind": k, "value": v, "people": None, "photo": ""}
+                         for m, s, st, t, k, v in rows])
 
 
-def test_report_count(data):
-    assert F.report_count(data.reports, "demo05") == 2
-    assert F.report_count(data.reports, "nobody") == 0
+def test_accuracy_counts_only_reports_others_can_confirm():
+    r = _reports([
+        (0, "me", "T09", "", "crowd", "long"), (3, "a", "T09", "", "crowd", "medium"),     # 差一級：相符
+        (10, "me", "T01", "bento", "shelf", "empty"), (12, "b", "T01", "bento", "shelf", "plenty"),  # 差兩級
+        (20, "me", "T08", "", "crowd", "none"),                                              # 沒人可比對
+        (40, "me", "T10", "", "crowd", "short"), (70, "c", "T10", "", "crowd", "short"),     # 超過 15 分鐘
+    ])
+    s = F.accuracy_stats(r, "me")
+    assert (s["count"], s["checked"], s["matched"]) == (4, 2, 1) and s["accuracy"] == 0.5
+
+
+def test_no_comparable_reports_means_unknown_accuracy():
+    s = F.accuracy_stats(_reports([(0, "me", "T09", "", "crowd", "long")]), "me")
+    assert s["accuracy"] is None and s["checked"] == 0
+
+
+@pytest.mark.parametrize("count,checked,acc,tier", [
+    (0, 0, None, "新手雷達"), (4, 0, None, "新手雷達"), (5, 0, None, "銅雷達"),
+    (20, 0, None, "銅雷達"),            # 次數夠，但沒有可比對的回報：卡在銅
+    (20, 3, 0.6, "銅雷達"),             # 準確率不夠
+    (20, 3, 0.7, "銀雷達"), (40, 5, 0.85, "金雷達"), (40, 5, 0.75, "銀雷達"),
+    (80, 12, 0.95, "鑽石雷達"), (80, 9, 0.95, "金雷達"),
+])
+def test_tiers_need_count_and_accuracy(count, checked, acc, tier):
+    t = F.tier_of({"count": count, "checked": checked, "matched": 0, "accuracy": acc})
+    assert t["name"] == tier
+
+
+def test_newbie_only_default_avatar_and_frames_unlock():
+    t0 = F.tier_of({"count": 0, "checked": 0, "matched": 0, "accuracy": None})
+    assert t0["characters"] == ["onigiri"] and len(t0["frames"]) == 1 and "再回報 5 次" in t0["next_hint"]
+    t3 = F.tier_of({"count": 40, "checked": 5, "matched": 5, "accuracy": 1.0})
+    assert len(t3["characters"]) == 4 and len(t3["frames"]) == 4
+
+
+@pytest.mark.parametrize("character", list(F.CHARACTERS))
+def test_avatar_svg_is_self_contained(character):
+    svg = F.avatar_svg(character, 4)
+    assert svg.startswith("<svg") and svg.endswith("</svg>")
+    assert "http" not in svg.replace('xmlns="http://www.w3.org/2000/svg"', "") and "<script" not in svg
+
+
+def test_maps_url_is_walking_directions():
+    from urllib.parse import parse_qs, urlparse
+    stores = T.load_trial().stores.set_index("store_id")
+    s = stores.loc["T09"].copy(); s["store_id"] = "T09"
+    q = parse_qs(urlparse(F.maps_walk_url("管理學院", s)).query)
+    assert q["travelmode"] == ["walking"] and "管理學院" in q["origin"][0] and "白鬍子" in q["destination"][0]
+
+
+def test_road_reports_cooldown_and_status(tmp_path):
+    t = datetime(2026, 12, 14, 12, 0)
+    assert F.add_road_report("a", "cross_road", "jammed", t, tmp_path)[0]
+    assert not F.add_road_report("a", "cross_road", "smooth", t + pd.Timedelta(minutes=2), tmp_path)[0]
+    assert F.add_road_report("b", "cross_road", "jammed", t + pd.Timedelta(minutes=3), tmp_path)[0]
+    assert not F.add_road_report("c", "nowhere", "jammed", t, tmp_path)[0]
+    st = F.road_status(F.load_road(tmp_path), t + pd.Timedelta(minutes=5))
+    assert st["cross_road"]["value"] == "jammed" and st["cross_road"]["count"] == 2
+    assert F.road_status(F.load_road(tmp_path), t + pd.Timedelta(minutes=40)) == {}   # 30 分鐘後失效
+
+
+def test_walk_factor_by_area():
+    status = {"cross_road": {"value": "jammed"}, "campus_gate": {"value": "busy"}}
+    assert F.walk_factor("後門", status) == pytest.approx(1.3 * 1.15)
+    assert F.walk_factor("校內", status) == 1.0
+    assert F.walk_factor("校內", {"campus_gate": {"value": "rain"}}) == pytest.approx(1.2)
+    assert F.walk_factor("後門", {}) == 1.0
+
+
+def test_total_time_uses_road_factor(data):
+    ov = T.store_overview(data, T.DEMO_NOW, set())
+    road = {"cross_road": {"value": "jammed"}}
+    out = F.total_time(ov, F.load_walk(), "管理學院", T.DEMO_NOW, road).set_index("store_id")
+    assert out.loc["T09", "walk_min"] == pytest.approx(out.loc["T09", "walk_base"] * 1.3, abs=0.05)
+    assert out.loc["T02", "walk_min"] == out.loc["T02", "walk_base"]     # 校內的店不經過中央路
