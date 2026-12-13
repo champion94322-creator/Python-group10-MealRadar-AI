@@ -184,4 +184,4 @@ def test_total_time_uses_road_factor(data):
     road = {"cross_road": {"value": "jammed"}}
     out = F.total_time(ov, F.load_walk(), "管理學院", T.DEMO_NOW, road).set_index("store_id")
     assert out.loc["T09", "walk_min"] == pytest.approx(out.loc["T09", "walk_base"] * 1.3, abs=0.05)
-    assert out.loc["T02", "walk_min"] == out.loc["T02", "walk_base"]     # 校內的店不經過中央路
+    assert out.loc["T04", "walk_min"] == out.loc["T04", "walk_base"]     # 校內的店不經過中央路

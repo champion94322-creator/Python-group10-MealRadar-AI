@@ -1,10 +1,6 @@
 store_id,target,usual_time,source
 T01,bento,12:30,estimate
 T01,onigiri,12:40,estimate
-T02,bento,12:30,estimate
-T02,onigiri,12:40,estimate
-T03,bento,12:20,estimate
-T03,onigiri,12:30,estimate
 T04,bento,13:00,estimate
 T05,bento,12:30,estimate
 T06,bento,12:40,estimate

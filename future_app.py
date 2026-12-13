@@ -188,7 +188,7 @@ def level_section(sid: str, reports: pd.DataFrame) -> None:
         c2.caption(tier["next_hint"] or "已經是最高等級 💎")
 
         if tier["index"] == 0:
-            st.caption("新手只能使用預設的飯糰頭貼。回報 5 次升到銅雷達，就能換便當、拉麵、三明治。")
+            st.caption("新手只能使用預設的白飯糰。每升一級解鎖更高級的食物：便當 → 豪華拉麵 → 鐵板牛排 → 金箔握壽司。")
         else:
             a, b = st.columns(2)
             st.session_state.f_char = a.selectbox("頭貼角色", tier["characters"], format_func=F.CHARACTERS.get,

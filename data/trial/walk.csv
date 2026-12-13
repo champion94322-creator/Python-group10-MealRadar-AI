@@ -1,7 +1,5 @@
 building,store_id,minutes,source
 管理學院,T01,10,estimate
-管理學院,T02,5,estimate
-管理學院,T03,6,estimate
 管理學院,T04,9,estimate
 管理學院,T05,6,estimate
 管理學院,T06,12,estimate
@@ -10,8 +8,6 @@ building,store_id,minutes,source
 管理學院,T09,11,estimate
 管理學院,T10,12,estimate
 總圖書館,T01,9,estimate
-總圖書館,T02,4,estimate
-總圖書館,T03,4,estimate
 總圖書館,T04,8,estimate
 總圖書館,T05,4,estimate
 總圖書館,T06,11,estimate
@@ -20,8 +16,6 @@ building,store_id,minutes,source
 總圖書館,T09,10,estimate
 總圖書館,T10,11,estimate
 工學院,T01,12,estimate
-工學院,T02,6,estimate
-工學院,T03,7,estimate
 工學院,T04,10,estimate
 工學院,T05,7,estimate
 工學院,T06,14,estimate
@@ -30,8 +24,6 @@ building,store_id,minutes,source
 工學院,T09,13,estimate
 工學院,T10,14,estimate
 理學院,T01,11,estimate
-理學院,T02,6,estimate
-理學院,T03,5,estimate
 理學院,T04,10,estimate
 理學院,T05,5,estimate
 理學院,T06,13,estimate

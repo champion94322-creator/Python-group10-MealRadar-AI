@@ -351,8 +351,8 @@ TIERS = [
     ("金雷達", "🥇", 30, 5, 0.80, "#e0b43a", 6),
     ("鑽石雷達", "💎", 60, 10, 0.90, "#5ec8f2", 7),
 ]
-# 我們設計的頭貼角色；新手只能用預設的飯糰
-CHARACTERS = {"onigiri": "飯糰", "bento": "便當", "ramen": "拉麵", "sandwich": "三明治"}
+# 我們設計的頭貼角色：每升一級解鎖更高級的食物（順序＝解鎖順序）
+CHARACTERS = {"onigiri": "白飯糰", "bento": "便當", "ramen": "豪華拉麵", "steak": "鐵板牛排", "sushi": "金箔握壽司"}
 
 
 def tier_of(stats: dict) -> dict:
@@ -376,27 +376,106 @@ def tier_of(stats: dict) -> dict:
         hint = f"升到{nxt[1]} {nxt[0]}：" + "、".join(parts)
     return {"index": idx, "name": name, "badge": badge, "next_hint": hint,
             "frames": [t[5] for t in TIERS[:idx + 1]], "frame_names": [t[0] for t in TIERS[:idx + 1]],
-            "characters": ["onigiri"] if idx == 0 else list(CHARACTERS)}
+            "characters": list(CHARACTERS)[:idx + 1]}
+
+
+def _sparkle(x: float, y: float, r: float, color: str) -> str:
+    return (f'<path d="M{x} {y - r} Q{x} {y} {x + r} {y} Q{x} {y} {x} {y + r} '
+            f'Q{x} {y} {x - r} {y} Q{x} {y} {x} {y - r} Z" fill="{color}"/>')
+
+
+def _face(x: float, y: float, eye: str = "#333", mouth: str = "#333", sclera: str | None = None) -> str:
+    """可愛的臉：x 是兩眼中點，y 是眼睛高度。"""
+    out = ""
+    for ex in (x - 4, x + 4):
+        if sclera:
+            out += f'<circle cx="{ex}" cy="{y}" r="2.8" fill="{sclera}"/>'
+        out += f'<circle cx="{ex}" cy="{y}" r="{1.4 if sclera else 2.3}" fill="{eye}"/>'
+    return out + (f'<path d="M{x - 3.5} {y + 5} q3.5 3.5 7 0" stroke="{mouth}" stroke-width="1.8" '
+                  'fill="none" stroke-linecap="round"/>')
+
+
+_FOODS = {
+    # 新手：只有白飯和一片海苔
+    "onigiri": ('<path d="M36 17 L56 53 Q36 60 16 53 Z" fill="#FFFFFF" stroke="#D8D8D8" stroke-width="1.5" '
+                'stroke-linejoin="round"/><rect x="27" y="47" width="18" height="10" rx="2" fill="#2F4F3A"/>'
+                + _face(36, 39)),
+    # 銅：便當，梅子飯＋玉子燒＋花椰菜
+    "bento": ('<rect x="12" y="24" width="48" height="34" rx="6" fill="#B03A2E"/>'
+              '<rect x="16" y="28" width="40" height="26" rx="3" fill="#FDF2E9"/>'
+              '<line x1="38" y1="28" x2="38" y2="54" stroke="#E8D5C0" stroke-width="1.5"/>'
+              '<circle cx="27" cy="33" r="2.6" fill="#C0392B"/>'
+              '<rect x="41" y="31" width="12" height="8" rx="2" fill="#F5C542" stroke="#D9A400"/>'
+              '<circle cx="45" cy="47" r="4.5" fill="#3E8E41"/><circle cx="50" cy="45" r="3.8" fill="#4CA84F"/>'
+              + _face(27, 42)),
+    # 銀：拉麵，叉燒＋溏心蛋＋海苔＋熱氣
+    "ramen": ('<path d="M27 21 q-3 -4 0 -8 M36 19 q-3 -4 0 -8 M45 21 q-3 -4 0 -8" stroke="#B8C2CC" '
+              'stroke-width="2" fill="none" stroke-linecap="round"/>'
+              '<path d="M10 33 h52 q-2 25 -26 25 q-24 0 -26 -25 z" fill="#C8463F"/>'
+              '<path d="M14 40 h44" stroke="#E9C46A" stroke-width="2" stroke-dasharray="4 3"/>'
+              '<ellipse cx="36" cy="33" rx="26" ry="6" fill="#F3C77A"/>'
+              '<rect x="30" y="20" width="7" height="13" rx="1" fill="#2F4F3A" transform="rotate(-12 33 27)"/>'
+              '<circle cx="24" cy="32" r="5" fill="#E9A8A2" stroke="#B85C57" stroke-width="1.2"/>'
+              '<ellipse cx="47" cy="32" rx="6" ry="4.3" fill="#FFFFFF"/><circle cx="47" cy="32" r="2.6" fill="#F5A623"/>'
+              + _face(36, 47, sclera="#FFFFFF", mouth="#FFFFFF")),
+    # 金：鐵板牛排，木盤＋鐵板＋烤痕＋配菜＋滋滋聲
+    "steak": ('<path d="M22 19 q2 -3 0 -6 M30 17 q2 -3 0 -6 M50 19 q2 -3 0 -6" stroke="#FFFFFF" '
+              'stroke-width="2" fill="none" stroke-linecap="round"/>'
+              '<ellipse cx="36" cy="48" rx="29" ry="14" fill="#8B5A2B"/>'
+              '<ellipse cx="36" cy="44" rx="26" ry="14" fill="#3A3A3A"/>'
+              '<path d="M16 42 q2 -15 19 -15 q19 0 19 13 q0 10 -19 10 q-19 0 -19 -8z" fill="#8B3A1E" '
+              'stroke="#5E2410" stroke-width="1.5"/>'
+              '<path d="M22 34 l8 8 M30 31 l10 10 M40 30 l8 8" stroke="#4A1A0A" stroke-width="2" stroke-linecap="round"/>'
+              '<circle cx="54" cy="51" r="3.2" fill="#4CA84F"/><circle cx="49" cy="54" r="2.4" fill="#F5C542"/>'
+              '<circle cx="53" cy="56" r="2.2" fill="#F5C542"/>'
+              + _face(35, 39, sclera="#FFF3D6", eye="#222", mouth="#FFF3D6")),
+    # 鑽石：黑漆金邊壽司台＋鮭魚、鮪魚握壽司＋金箔
+    "sushi": ('<rect x="9" y="42" width="54" height="13" rx="3" fill="#161616" stroke="#D4AF37" stroke-width="1.8"/>'
+              '<rect x="14" y="55" width="5" height="4" fill="#161616"/><rect x="53" y="55" width="5" height="4" fill="#161616"/>'
+              '<rect x="13" y="34" width="22" height="10" rx="5" fill="#FFFFFF"/>'
+              '<rect x="11" y="27" width="26" height="11" rx="5.5" fill="#F58A4B"/>'
+              '<path d="M16 29 l3 7 M22 28 l3 8 M28 28 l3 8" stroke="#FFD9C2" stroke-width="1.6"/>'
+              '<rect x="38" y="35" width="20" height="9" rx="4.5" fill="#FFFFFF"/>'
+              '<rect x="36" y="28" width="24" height="10" rx="5" fill="#C7303A"/>'
+              '<path d="M46 29 l4 1 l-1 3 l-4 -1z M52 31 l3 0 l-1 3 l-3 -1z M20 27 l4 -1 l0 3 l-3 1z" fill="#E8C547"/>'
+              '<circle cx="58" cy="49" r="2.2" fill="#F26B1D"/><circle cx="54" cy="49" r="2.2" fill="#F26B1D"/>'
+              '<circle cx="56" cy="46" r="2.2" fill="#F26B1D"/>'
+              + _face(24, 32, eye="#5A1E00", mouth="#5A1E00")),
+}
+
+# 外框：(背景, 外框顏色清單（漸層）, 寬度, 雙框, 星光數, 皇冠)
+_FRAMES = [
+    ("#F4F1EA", ["#B8BEC4"], 2, False, 0, False),
+    ("#FFF3E6", ["#C98545", "#8A5426"], 4, False, 0, False),
+    ("#F2F5F8", ["#F4F7FA", "#8E9AA8"], 5, False, 1, False),
+    ("#FFF6D6", ["#FFE27A", "#C8901A"], 6, True, 2, False),
+    ("#2B2350", ["#7FE3FF", "#A98BFF", "#5EC8F2"], 6, True, 4, True),
+]
+_SPARKS = [(60, 14, 5), (12, 18, 4), (63, 56, 4), (9, 52, 3.5)]
 
 
 def avatar_svg(character: str, tier_index: int, size: int = 72) -> str:
-    """我們自己設計的頭貼（純 SVG，不用外部圖片）：外框顏色代表等級，中間是食物角色加雷達波。"""
-    color, width = TIERS[tier_index][5], TIERS[tier_index][6]
-    face = ('<circle cx="31" cy="40" r="2.4" fill="#333"/><circle cx="41" cy="40" r="2.4" fill="#333"/>'
-            '<path d="M31 46 q5 4 10 0" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round"/>')
-    body = {
-        "onigiri": '<path d="M36 16 L58 54 Q36 62 14 54 Z" fill="#fff" stroke="#ddd" stroke-width="1.5" '
-                   'stroke-linejoin="round"/><rect x="25" y="47" width="22" height="11" rx="2" fill="#2f4f3a"/>',
-        "bento": '<rect x="14" y="24" width="44" height="34" rx="6" fill="#c0392b"/>'
-                 '<rect x="18" y="28" width="36" height="26" rx="4" fill="#fdf2e9"/>'
-                 '<circle cx="47" cy="34" r="4" fill="#f5b041"/>',
-        "ramen": '<path d="M12 36 h48 q-2 22 -24 22 q-22 0 -24 -22 z" fill="#e67e22"/>'
-                 '<path d="M18 36 q6 -8 12 0 q6 -8 12 0 q6 -8 12 0" stroke="#f9e79f" stroke-width="3" fill="none"/>',
-        "sandwich": '<path d="M12 52 L36 22 L60 52 Z" fill="#f5cba7" stroke="#d68910" stroke-width="2" '
-                    'stroke-linejoin="round"/><path d="M18 46 h36" stroke="#58d68d" stroke-width="4"/>',
-    }[character]
-    waves = (f'<path d="M50 14 q6 4 6 10" stroke="{color}" stroke-width="2.5" fill="none" stroke-linecap="round"/>'
-             f'<path d="M54 8 q10 6 10 16" stroke="{color}" stroke-width="2.5" fill="none" stroke-linecap="round"/>')
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 72 72">'
-            f'<circle cx="36" cy="36" r="{34 - width / 2}" fill="#fff8e7" stroke="{color}" stroke-width="{width}"/>'
-            f'{body}{face}{waves}</svg>')
+    """我們自己設計的頭貼（純 SVG，不用外部圖片）。
+
+    食物越高級代表等級越高（白飯糰 → 便當 → 拉麵 → 牛排 → 金箔握壽司）；
+    外框也跟著升級：顏色、漸層、雙框、星光，鑽石還有皇冠。
+    """
+    bg, colors, width, double, sparks, crown = _FRAMES[tier_index]
+    gid = f"mr{tier_index}{character}"
+    stops = "".join(f'<stop offset="{i / max(len(colors) - 1, 1):.2f}" stop-color="{c}"/>'
+                    for i, c in enumerate(colors))
+    ring = f"url(#{gid})" if len(colors) > 1 else colors[0]
+    r = 34 - width / 2 - (3 if double else 0)
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 72 72">',
+           f'<defs><linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="1">{stops}</linearGradient></defs>',
+           f'<circle cx="36" cy="36" r="{r}" fill="{bg}" stroke="{ring}" stroke-width="{width}"/>']
+    if double:
+        out.append(f'<circle cx="36" cy="36" r="34.5" fill="none" stroke="{ring}" stroke-width="1.5"/>')
+    out.append(_FOODS[character])
+    spark_color = "#FFFFFF" if tier_index == 4 else "#E8B923"
+    out += [_sparkle(x, y, s, spark_color) for x, y, s in _SPARKS[:sparks]]
+    if crown:
+        out.append('<path d="M27 11 L29.5 3 L33 8 L36 1 L39 8 L42.5 3 L45 11 Z" fill="#FFD54A" '
+                   'stroke="#B8860B" stroke-width="1" stroke-linejoin="round"/><circle cx="36" cy="7.5" r="1.6" fill="#5EC8F2"/>')
+    out.append("</svg>")
+    return "".join(out)
