@@ -229,3 +229,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 本機工具（ngrok 執行檔），不上傳
+tools/

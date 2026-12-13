@@ -6,6 +6,7 @@ import time as _time
 import pandas as pd
 import streamlit as st
 
+import future_app as FA
 import trial as T
 from vision import analyze_crowd, analyze_shelf, backend_name
 
@@ -47,6 +48,8 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
         demo_time = st.toggle(f"使用示範時間（{T.DEMO_NOW:%m/%d} 週一 {T.DEMO_NOW:%H:%M}）", key="trial_demo",
                               help="報告時中午已過，可切到這裡展示午餐尖峰的畫面；回報會寫進另一個示範檔，不影響實測資料")
         st.caption(f"拍照辨識：{backend_name()}")
+        future_on = st.toggle("🧪 測試中的新功能", value=False, key="future_on",
+                              help="總用餐時長、10／20 分鐘後人潮預測、店家數據後台、回報等級與頭貼。尚未實測，數字多為推估")
 
     reports_file = "demo_reports.csv" if demo_time else "reports.csv"
 
@@ -68,14 +71,21 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
             for e in data.errors:
                 st.write("•", e)
 
-    tab_home, tab_report, tab_food, tab_info = st.tabs(["⏱️ 現在哪裡不用等", "📣 我要回報", "🍱 找吃的", "ℹ️ 資料怎麼來"])
+    tab_names = ["⏱️ 現在哪裡不用等", "📣 我要回報", "🍱 找吃的", "ℹ️ 資料怎麼來"]
+    if future_on:
+        tab_names.append("📈 店家後台（測試版）")
+    tab_home, tab_report, tab_food, tab_info, *tab_more = st.tabs(tab_names)
 
     # -----------------------------------------------------------------------
     with tab_home:
+        building = FA.pick_building() if future_on else None
+
         @live
         def overview() -> None:
             d, n = data_(), now_()
             ov = T.store_overview(d, n, diet)
+            if future_on:
+                ov = FA.apply_total_time(ov, building, n)
             st.subheader(f"現在哪裡不用等　🕒 {n:%m/%d}（{T.WEEKDAY_LABELS[n.weekday()]}）{n:%H:%M}")
             if diet:
                 st.caption("已套用飲食限制：" + "、".join(T.DIET_OPTIONS[x] for x in sorted(diet))
@@ -87,7 +97,7 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
             if fit.empty:
                 st.warning("現在沒有符合條件、而且有開的店家。")
             for _, r in fit.iterrows():
-                _store_card(d, r, n, diet)
+                _store_card(d, r, n, diet, future_on)
             if not no_fit.empty:
                 with st.expander(f"有開，但依菜單沒有你能吃的（{len(no_fit)} 家）"):
                     for _, r in no_fit.iterrows():
@@ -101,7 +111,9 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
 
     # -----------------------------------------------------------------------
     with tab_report:
-        _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_)
+        if future_on:
+            FA.level_section(sid, data.reports)
+        _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, future_on)
 
     # -----------------------------------------------------------------------
     with tab_food:
@@ -152,8 +164,12 @@ def render(sid: str, diet: set[str], live_on: bool) -> None:
         st.caption("目前的人潮推估資料：" + "、".join(f"{T.SOURCE_TEXT.get(k, k)} {v} 格" for k, v in src.items())
                    + "。要更新請編輯 data/trial/baseline.csv 的 level 與 source 欄位。")
 
+    if future_on:
+        with tab_more[0]:
+            FA.dashboard_tab(data)
 
-def _store_card(d: T.TrialData, r: pd.Series, now, diet: set[str]) -> None:
+
+def _store_card(d: T.TrialData, r: pd.Series, now, diet: set[str], future_on: bool = False) -> None:
     with st.container(border=True):
         c1, c2 = st.columns([3, 2])
         c1.markdown(f"**{r['store_name']}**　{T.STORE_TYPE_LABELS[r['store_type']]}・{r['area']}")
@@ -172,6 +188,8 @@ def _store_card(d: T.TrialData, r: pd.Series, now, diet: set[str]) -> None:
                 st.caption(f"依你的飲食限制，可吃 {r['edible_count']} / {r['item_count']} 項")
         for a in r["sellout_alerts"]:
             st.warning(f"{a}，現在去可能選擇不多", icon="⏰")
+        if future_on:
+            FA.card_extras(d, r, now)
 
         with st.expander(f"📋 {r['store_name']} 詳細資料"):
             s = d.stores.set_index("store_id").loc[r["store_id"]]
@@ -204,7 +222,7 @@ def _store_card(d: T.TrialData, r: pd.Series, now, diet: set[str]) -> None:
                 st.image([str(T.PHOTO_DIR / p) for p in photos[:3]], width=220)
 
 
-def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_) -> None:
+def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, future_on=False) -> None:
     st.subheader("📣 我要回報：幫其他同學看一下現場")
     st.caption(f"不用登入；同一項目 {T.REPORT_COOLDOWN} 分鐘內只算一次，{T.REPORT_MAX_AGE} 分鐘後失效。"
                + ("（示範時間：回報寫進示範檔）" if demo_time else ""))
@@ -332,7 +350,7 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_) -> N
             "店家": rep["store_id"].map(snames),
             "項目": [inames.get(t, "排隊人潮") if t else "排隊人潮" for t in rep["target"]],
             "回報": [what(r) for _, r in rep.iterrows()],
-            "是你": (rep["session_id"] == sid).map({True: "✔", False: ""}),
+            "是你": (rep["session_id"] == sid).map({True: FA.avatar(sid) if future_on else "✔", False: ""}),
         }).head(20), hide_index=True, width="stretch")
 
     feed()
