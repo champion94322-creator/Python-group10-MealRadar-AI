@@ -6,11 +6,15 @@ import time as _time
 import pandas as pd
 import streamlit as st
 
+import future as F
 import future_app as FA
 import trial as T
 from vision import analyze_crowd, analyze_shelf, backend_name
 
 REFRESH_SECONDS = 10
+
+
+TIME_LIMITS = ["10 分", "15 分", "20 分", "30 分", "45 分", "60 分", "不限"]
 
 
 def _fmt_wait(r) -> str:
@@ -119,9 +123,10 @@ def render(sid: str, diet: set[str], live_on: bool, local: bool = False) -> None
 
     # -----------------------------------------------------------------------
     with tab_report:
+        st.info("📷 要上傳**人潮或貨架照片**：先在下面選店家，再滑到最下面的「拍照讓 AI 判斷」。")
         if future_on:
             FA.level_section(sid, data.reports)
-            FA.road_report_section(sid, now)
+        FA.road_report_section(sid, now)   # 路況、下雨：不用打開 🧪 也能回報
         _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, future_on)
 
     # -----------------------------------------------------------------------
@@ -130,7 +135,13 @@ def render(sid: str, diet: set[str], live_on: bool, local: bool = False) -> None
         c1, c2 = st.columns(2)
         budget = c1.slider("預算（元）", 50, 400, 200, step=10, key="t_budget")
         only_open = c2.toggle("只看現在有開的", value=True, key="t_open")
-        ov = T.store_overview(data, now, diet).set_index("store_id")
+        c3, c4 = st.columns(2)
+        buildings = F.buildings(F.load_walk())
+        building = c3.selectbox("你現在在哪？", buildings, key="t_food_building")
+        limit = c4.select_slider("最多有幾分鐘吃飯（走路＋排隊＋等餐）", TIME_LIMITS, value="不限", key="t_time")
+        ov = FA.apply_total_time(T.store_overview(data, now, diet), building, now).set_index("store_id")
+        max_min = None if limit == "不限" else int(limit.split()[0])
+        FA.road_banner(now)
         rows = []
         for _, it in data.menu.iterrows():
             ok, why = T.edible(it, diet)
@@ -140,21 +151,28 @@ def render(sid: str, diet: set[str], live_on: bool, local: bool = False) -> None
             price = int(it["price"]) if it["price"] else None
             if price is not None and price > budget:
                 continue
+            total = s.get("total_min")
+            has_total = total is not None and not pd.isna(total)
+            if max_min is not None and has_total and total > max_min:
+                continue
             state = s["states"].get(it["item_id"])
             rows.append({
                 "店家": s["store_name"], "餐點": it["item_name"],
                 "價格": f"{price} 元" if price else "價格待確認",
+                "總時長": (f"約 {total:.0f} 分（{s['ready_at']:%H:%M} 拿到）" if has_total
+                         else "無法估計"),
                 "等待": _fmt_wait(s).replace("⏱️ ", "") if s["status"] == "open" else s["status_text"],
                 "現場回報": _fmt_level(state, T.STOCK_LABELS, T.STOCK_ICONS) if state else "—",
                 "備註": "、".join(x for x in [why, it["note"]] if x),
-                "_w": 999 if s["wait_min"] is None or pd.isna(s["wait_min"]) else s["wait_min"],
+                "_w": total if has_total else 999,
             })
         if not rows:
-            st.info("沒有符合條件的餐點。可以調高預算，或關掉「只看現在有開的」。")
+            st.info("沒有符合條件的餐點。可以調高預算、放寬時間，或關掉「只看現在有開的」。")
         else:
             df = pd.DataFrame(rows).sort_values(["_w", "店家"]).drop(columns="_w")
             st.dataframe(df, hide_index=True, width="stretch")
-            st.caption("依店家等待時間排序。便利商店的品項太多，沒有列在這裡，請看首頁的貨架狀態。")
+            st.caption("依總時長排序：總時長＝走路＋排隊＋點完餐等餐（有同學回報就用回報，沒有就用推估）。"
+                       "「無法估計」的店不會被時間條件過濾掉。便利商店的品項太多，沒有列在這裡，請看首頁的貨架狀態。")
 
     # -----------------------------------------------------------------------
     with tab_info:
@@ -271,6 +289,9 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, futu
             for col, (v, label) in zip(st.columns(3), T.STOCK_LABELS.items()):
                 if col.button(f"{T.STOCK_ICONS[v]} {label}", key=f"t_stock_{v}", width="stretch"):
                     send(store_id, item, "stock", v)
+
+    if not is_cvs:
+        FA.prep_report_section(sid, store_id, names[store_id], now)
 
     st.divider()
     st.markdown("**📷 拍照讓 AI 判斷**")

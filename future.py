@@ -36,17 +36,21 @@ def buildings(walk: pd.DataFrame) -> list[str]:
 
 
 def total_time(ov: pd.DataFrame, walk: pd.DataFrame, building: str, now: datetime,
-               road: dict[str, dict] | None = None) -> pd.DataFrame:
+               road: dict[str, dict] | None = None, prep: dict[str, dict] | None = None) -> pd.DataFrame:
     """在總覽表加上 walk_min、prep_min、total_min、ready_at；依總時長排序（有開的店在前）。
 
     road＝各段路況（road_status 的結果），有的話會依路況調整走路時間。
+    prep＝各店等餐回報（prep_status 的結果），有的話會和推估值加權。
     """
     w = walk[walk["building"] == building].set_index("store_id")["minutes"]
     out = ov.copy()
     out["walk_base"] = out["store_id"].map(w)
     out["walk_factor"] = [walk_factor(a, road or {}) for a in out["area"]] if "area" in out else 1.0
     out["walk_min"] = (out["walk_base"] * out["walk_factor"]).round(1)
-    out["prep_min"] = out["store_type"].map(PREP_MINUTES).fillna(5)
+    prior = out["store_type"].map(PREP_MINUTES).fillna(5)
+    rep = [(prep or {}).get(s, {}) for s in out["store_id"]]
+    out["prep_count"] = [p.get("count", 0) for p in rep]
+    out["prep_min"] = [round(blend_prep(pr, p.get("median"), p.get("count", 0)), 1) for pr, p in zip(prior, rep)]
     wait = out["wait_min"].astype(float)
     out["total_min"] = out["walk_min"] + wait + out["prep_min"]
     out["ready_at"] = [None if pd.isna(m) else now + timedelta(minutes=float(m)) for m in out["total_min"]]
@@ -116,6 +120,60 @@ def add_road_report(session_id: str, segment: str, value: str, at: datetime,
     return True, "謝謝回報路況！"
 
 
+# ---------------------------------------------------------------------------
+# 等餐時間回報：拿到餐的同學回報「點完餐等了幾分鐘」，回報越多越取代推估值
+# ---------------------------------------------------------------------------
+
+PREP_FILE = "prep_reports.csv"
+PREP_CHOICES = {3: "3 分內", 5: "5 分", 10: "10 分", 15: "15 分", 20: "20 分以上"}
+PREP_WINDOW = 60       # 分鐘：只看最近 1 小時（出餐速度變得比排隊慢，所以比其他回報放寬）
+PREP_PRIOR_WEIGHT = 3  # 推估值算作 3 筆回報的份量：回報 3 筆時各占一半
+
+
+def load_prep(data_dir=T.TRIAL_DIR, file: str = PREP_FILE) -> pd.DataFrame:
+    df = T._read(data_dir / file, ["reported_at", "session_id", "store_id", "minutes"])
+    df["reported_at"] = pd.to_datetime(df["reported_at"], format=T.TIME_FMT, errors="coerce")
+    df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce")
+    df = df.dropna(subset=["reported_at", "minutes"])
+    return df[df["minutes"].isin(list(PREP_CHOICES))].reset_index(drop=True)
+
+
+def add_prep_report(session_id: str, store_id: str, minutes: int, at: datetime,
+                    data_dir=T.TRIAL_DIR, file: str = PREP_FILE) -> tuple[bool, str]:
+    import csv
+    if minutes not in PREP_CHOICES or not store_id:
+        return False, "回報內容不正確"
+    old = load_prep(data_dir, file)
+    mine = old[(old["session_id"] == session_id) & (old["store_id"] == store_id)]
+    if ((at - mine["reported_at"]) < pd.Timedelta(minutes=T.REPORT_COOLDOWN)).any():
+        return False, f"你在 {T.REPORT_COOLDOWN} 分鐘內回報過這家店的等餐時間了"
+    path = data_dir / file
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["reported_at", "session_id", "store_id", "minutes"])
+        w.writerow([at.strftime(T.TIME_FMT), session_id, store_id, minutes])
+    return True, "謝謝回報等餐時間！"
+
+
+def prep_status(prep: pd.DataFrame, now: datetime, window: int = PREP_WINDOW) -> dict[str, dict]:
+    """每家店最近的等餐回報：中位數（不怕極端值）與筆數；同一人只算最新一筆。"""
+    if prep.empty:
+        return {}
+    age = (now - prep["reported_at"]).dt.total_seconds() / 60
+    df = prep[(age >= 0) & (age <= window)].sort_values("reported_at", kind="stable")
+    df = df.groupby(["store_id", "session_id"]).tail(1)
+    return {s: {"median": float(g["minutes"].median()), "count": len(g)} for s, g in df.groupby("store_id")}
+
+
+def blend_prep(prior: float, median: float | None, count: int, k: float = PREP_PRIOR_WEIGHT) -> float:
+    """推估值和回報中位數加權：回報越多，越相信回報。"""
+    if not count or median is None:
+        return float(prior)
+    return (prior * k + median * count) / (k + count)
+
+
 def road_status(road: pd.DataFrame, now: datetime) -> dict[str, dict]:
     """每段路的結論（和其他回報一樣：30 分鐘失效、越新越重要、每人只算最新一筆）。"""
     df = road.rename(columns={"segment": "store_id"}).assign(target="", kind="road", people=None, photo="")
@@ -127,6 +185,32 @@ def road_status(road: pd.DataFrame, now: datetime) -> dict[str, dict]:
         support = g[g["value"] == value]
         out[seg] = {"value": value, "count": len(support), "age": int(support["age"].min())}
     return out
+
+
+ROAD_BASELINE_FILE = "road_baseline.csv"   # 模擬的「平常哪些時段路上會塞」，等實測回報累積後替換
+
+
+def load_road_baseline(data_dir=T.TRIAL_DIR, file: str = ROAD_BASELINE_FILE) -> pd.DataFrame:
+    df = T._read(data_dir / file, ["segment", "days", "start", "end", "value", "source"])
+    return df[df["segment"].isin(ROAD_SEGMENTS) & df["value"].isin(ROAD_LABELS)].reset_index(drop=True)
+
+
+def road_baseline_status(baseline: pd.DataFrame, now: datetime) -> dict[str, dict]:
+    """沒人回報時，依模擬資料推估現在各段路的狀況（平日 / 假日分開）。"""
+    day = "weekend" if now.weekday() >= 5 else "weekday"
+    hm = now.strftime("%H:%M")
+    out = {}
+    for _, r in baseline.iterrows():
+        if r["days"] in (day, "all") and r["start"] <= hm < r["end"]:
+            out[r["segment"]] = {"value": r["value"], "count": 0, "age": None, "simulated": True}
+    return out
+
+
+def road_now(now: datetime, data_dir=T.TRIAL_DIR) -> dict[str, dict]:
+    """各段路現在的狀況：有同學回報就用回報，沒有就用模擬推估。"""
+    status = road_baseline_status(load_road_baseline(data_dir), now)
+    status.update(road_status(load_road(data_dir), now))
+    return status
 
 
 def walk_factor(area: str, status: dict[str, dict]) -> float:

@@ -1,0 +1,9 @@
+segment,days,start,end,value,source
+campus_gate,weekday,11:50,12:00,busy,simulated
+campus_gate,weekday,12:00,12:20,jammed,simulated
+campus_gate,weekday,12:20,12:40,busy,simulated
+cross_road,weekday,11:55,12:05,busy,simulated
+cross_road,weekday,12:05,12:25,jammed,simulated
+cross_road,weekday,12:25,12:45,busy,simulated
+cross_road,weekday,17:20,18:20,busy,simulated
+campus_gate,weekday,17:10,17:30,busy,simulated

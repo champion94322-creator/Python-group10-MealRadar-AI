@@ -406,7 +406,7 @@ def _detector():
 
 MAX_UPLOAD_MB = 10            # 和 .streamlit/config.toml 的 server.maxUploadSize 一致
 MAX_PIXELS = 40_000_000       # 4000 萬像素；手機照片約 1200 萬
-ALLOWED_FORMATS = {"JPEG", "PNG"}
+ALLOWED_FORMATS = {"JPEG", "MPO", "PNG"}   # MPO：Samsung 等手機拍的 JPEG，副檔名一樣是 .jpg/.jpeg
 
 
 def check_image(image_bytes: bytes) -> str | None:

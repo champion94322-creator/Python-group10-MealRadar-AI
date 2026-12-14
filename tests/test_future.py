@@ -185,3 +185,69 @@ def test_total_time_uses_road_factor(data):
     out = F.total_time(ov, F.load_walk(), "管理學院", T.DEMO_NOW, road).set_index("store_id")
     assert out.loc["T09", "walk_min"] == pytest.approx(out.loc["T09", "walk_base"] * 1.3, abs=0.05)
     assert out.loc["T04", "walk_min"] == out.loc["T04", "walk_base"]     # 校內的店不經過中央路
+
+
+def test_phone_mpo_jpeg_is_accepted():
+    """Samsung 等手機拍的 .jpeg 其實是 MPO 格式，不能被擋掉，而且要能正常模糊。"""
+    from io import BytesIO
+
+    from PIL import Image
+
+    import trial as T
+    buf = BytesIO()
+    Image.new("RGB", (800, 600)).save(buf, "MPO", save_all=True, append_images=[Image.new("RGB", (160, 120))])
+    assert T.check_image(buf.getvalue()) is None
+    jpeg, _, err = T.prepare_photo(buf.getvalue())
+    assert jpeg and err is None
+
+
+def test_blend_prep_trusts_reports_more_as_they_grow():
+    assert F.blend_prep(12, None, 0) == 12
+    assert F.blend_prep(12, 20, 3) == 16              # 3 筆回報：推估和回報各占一半
+    assert F.blend_prep(12, 20, 9) == 18              # 9 筆：回報占 75%
+
+
+def test_prep_report_cooldown_median_and_window(tmp_path):
+    from datetime import datetime, timedelta
+    t0 = datetime(2026, 12, 14, 12, 0)
+    assert F.add_prep_report("a", "T07", 20, t0, tmp_path)[0]
+    assert not F.add_prep_report("a", "T07", 10, t0 + timedelta(minutes=2), tmp_path)[0]   # 冷卻中
+    assert F.add_prep_report("b", "T07", 10, t0 + timedelta(minutes=1), tmp_path)[0]
+    assert F.add_prep_report("c", "T07", 15, t0 + timedelta(minutes=1), tmp_path)[0]
+    assert not F.add_prep_report("d", "T07", 7, t0, tmp_path)[0]                         # 不在選項裡
+    st = F.prep_status(F.load_prep(tmp_path), t0 + timedelta(minutes=5))
+    assert st["T07"] == {"median": 15.0, "count": 3}
+    assert F.prep_status(F.load_prep(tmp_path), t0 + timedelta(minutes=F.PREP_WINDOW + 5)) == {}
+
+
+def test_total_time_uses_prep_reports():
+    import pandas as pd
+    from datetime import datetime
+    ov = pd.DataFrame({"store_id": ["S1"], "store_type": ["restaurant"], "area": ["校內"],
+                       "wait_min": [4.0], "status": ["open"]})
+    walk = pd.DataFrame({"building": ["管理學院"], "store_id": ["S1"], "minutes": [5.0], "source": ["estimate"]})
+    now = datetime(2026, 12, 14, 12, 0)
+    base = F.total_time(ov, walk, "管理學院", now).iloc[0]
+    assert base["prep_min"] == 12 and base["prep_count"] == 0
+    out = F.total_time(ov, walk, "管理學院", now, prep={"S1": {"median": 20.0, "count": 3}}).iloc[0]
+    assert out["prep_min"] == 16 and out["prep_count"] == 3 and out["total_min"] == 5 + 4 + 16
+
+
+def test_road_baseline_fills_in_when_nobody_reports(tmp_path):
+    from datetime import datetime
+    (tmp_path / F.ROAD_BASELINE_FILE).write_text(
+        "segment,days,start,end,value,source\ncross_road,weekday,12:05,12:25,jammed,simulated\n", encoding="utf-8")
+    mon_noon, sat_noon = datetime(2026, 12, 14, 12, 10), datetime(2026, 12, 19, 12, 10)
+    st = F.road_now(mon_noon, tmp_path)
+    assert st["cross_road"]["value"] == "jammed" and st["cross_road"]["simulated"]
+    assert F.walk_factor("後門", st) == F.ROAD_FACTOR["jammed"]
+    assert F.road_now(sat_noon, tmp_path) == {}                     # 假日不套平日的模擬
+    assert F.road_now(datetime(2026, 12, 14, 12, 30), tmp_path) == {}
+    F.add_road_report("u1", "cross_road", "smooth", mon_noon, tmp_path)
+    st = F.road_now(mon_noon, tmp_path)                             # 有人回報就以回報為準
+    assert st["cross_road"]["value"] == "smooth" and not st["cross_road"].get("simulated")
+
+
+def test_real_road_baseline_file_is_valid():
+    b = F.load_road_baseline()
+    assert len(b) > 0 and (b["start"] < b["end"]).all()

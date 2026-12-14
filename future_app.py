@@ -24,19 +24,21 @@ def pick_building() -> str | None:
 
 
 def road_banner(now) -> None:
-    status = F.road_status(F.load_road(), now)
+    status = F.road_now(now)
     if not status:
-        st.caption("🚦 路況：最近 30 分鐘沒有人回報")
+        st.caption("🚦 路況：最近 30 分鐘沒有人回報，平常這個時段也不塞")
         return
     st.caption("🚦 路況：" + "　".join(
-        f"{F.ROAD_SEGMENTS[k]} {F.ROAD_ICONS[v['value']]} {F.ROAD_LABELS[v['value']]}（{v['count']} 人・{v['age']} 分前）"
+        f"{F.ROAD_SEGMENTS[k]} {F.ROAD_ICONS[v['value']]} {F.ROAD_LABELS[v['value']]}"
+        + ("（模擬推估：平常這時段）" if v.get("simulated") else f"（{v['count']} 人・{v['age']} 分前）")
         for k, v in status.items()))
 
 
 def apply_total_time(ov: pd.DataFrame, building: str | None, now) -> pd.DataFrame:
     if not building:
         return ov
-    out = F.total_time(ov, F.load_walk(), building, now, F.road_status(F.load_road(), now))
+    out = F.total_time(ov, F.load_walk(), building, now, F.road_now(now),
+                       F.prep_status(F.load_prep(), now))
     out["maps_url"] = [F.maps_walk_url(building, r) for _, r in out.iterrows()]
     return out
 
@@ -45,7 +47,9 @@ def card_extras(d: T.TrialData, r: pd.Series, now) -> None:
     lines = []
     if "total_min" in r and pd.notna(r.get("total_min")):
         road = f"（路況 ×{r['walk_factor']:.2f}）" if r["walk_factor"] != 1 else ""
-        lines.append(f"🚶 走路 {r['walk_min']:.0f}{road} ＋ ⏱️ 排隊 {r['wait_min']:.0f} ＋ 🍳 等餐 {r['prep_min']:.0f} "
+        n = int(r.get("prep_count", 0) or 0)
+        prep_src = f"（{n} 人回報）" if n else "（推估）"
+        lines.append(f"🚶 走路 {r['walk_min']:.0f}{road} ＋ ⏱️ 排隊 {r['wait_min']:.0f} ＋ 🍳 等餐 {r['prep_min']:.0f}{prep_src} "
                      f"＝ **約 {r['total_min']:.0f} 分鐘**，{r['ready_at']:%H:%M} 左右拿到餐")
     if "maps_url" in r and r.get("maps_url"):
         lines.append(f"[🗺️ 在 Google 地圖看步行路線]({r['maps_url']})")
@@ -153,7 +157,7 @@ def dashboard_tab(data: T.TrialData) -> None:
 def road_report_section(sid: str, now) -> None:
     """路況回報：走過來的路上順不順。"""
     with st.container(border=True):
-        st.markdown("**🧪 🚦 走過來的路上順不順？**")
+        st.markdown("**🚦 路況和天氣：走過來的路上順不順？**")
         if msg := st.session_state.pop("f_road_msg", None):
             (st.success if msg[0] else st.warning)(msg[1])
         seg = st.radio("哪一段路", list(F.ROAD_SEGMENTS), format_func=F.ROAD_SEGMENTS.get, horizontal=True,
@@ -163,6 +167,18 @@ def road_report_section(sid: str, now) -> None:
                 st.session_state.f_road_msg = F.add_road_report(sid, seg, v, now)
                 st.rerun()
         st.caption("路況會調整「總用餐時長」裡的走路時間（人多 ×1.15、很擠 ×1.3、下雨 ×1.2，皆為推估）。")
+
+
+def prep_report_section(sid: str, store_id: str, store_name: str, now) -> None:
+    """等餐回報：拿到餐的同學回報點完餐等了幾分鐘。"""
+    if msg := st.session_state.pop("f_prep_msg", None):
+        (st.success if msg[0] else st.warning)(msg[1])
+    st.markdown(f"**🍳 拿到餐了嗎？在{store_name}點完餐等了幾分鐘？**")
+    for col, (m, label) in zip(st.columns(len(F.PREP_CHOICES)), F.PREP_CHOICES.items()):
+        if col.button(label, key=f"f_prep_{m}", width="stretch"):
+            st.session_state.f_prep_msg = F.add_prep_report(sid, store_id, m, now)
+            st.rerun()
+    st.caption("只算「點完餐到拿到餐」，不含排隊。回報越多，「總用餐時長」裡的等餐時間越接近實際。")
 
 
 def avatar(sid: str, reports: pd.DataFrame | None = None) -> str:
