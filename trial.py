@@ -39,6 +39,8 @@ CROWD_PEOPLE = {"none": 0, "short": 3, "medium": 8, "long": 12}
 CROWD_ICONS = {"none": "🟢", "short": "🟡", "medium": "🟠", "long": "🔴"}
 
 SHELVES = {"bento": "便當", "onigiri": "飯糰", "bread": "麵包三明治", "noodle": "麵類", "salad": "沙拉輕食"}
+# 便利商店各貨架常見價格帶（元，推估）：找吃的用最低價判斷預算
+SHELF_PRICES = {"bento": (69, 129), "onigiri": (25, 49), "bread": (30, 69), "noodle": (59, 99), "salad": (39, 89)}
 SHELF_LABELS = {"plenty": "還很多", "few": "剩幾個", "empty": "空了"}
 SHELF_ICONS = {"plenty": "🟢", "few": "🟡", "empty": "🔴"}
 SHELF_SEVERITY = {"plenty": 0, "few": 1, "empty": 2}

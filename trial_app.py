@@ -165,13 +165,35 @@ def render(sid: str, diet: set[str], live_on: bool, local: bool = False) -> None
                 "備註": "、".join(x for x in [why, it["note"]] if x),
                 "_w": total if has_total else 999,
             })
+        # 便利商店沒有逐項菜單：每個貨架列一列，價格用常見價格帶
+        for sid_, s in ov.iterrows():
+            if s["store_type"] != "convenience" or (only_open and s["status"] != "open"):
+                continue
+            total = s.get("total_min")
+            has_total = total is not None and not pd.isna(total)
+            if max_min is not None and has_total and total > max_min:
+                continue
+            for k, name in T.SHELVES.items():
+                lo, hi = T.SHELF_PRICES[k]
+                if lo > budget:
+                    continue
+                state = s["states"].get(k)
+                rows.append({
+                    "店家": s["store_name"], "餐點": f"{name}（貨架）",
+                    "價格": f"約 {lo}–{hi} 元",
+                    "總時長": (f"約 {total:.0f} 分（{s['ready_at']:%H:%M} 拿到）" if has_total else "無法估計"),
+                    "等待": _fmt_wait(s).replace("⏱️ ", "") if s["status"] == "open" else s["status_text"],
+                    "現場回報": _fmt_level(state, T.SHELF_LABELS, T.SHELF_ICONS) if state else "⚪ 沒有回報",
+                    "備註": "品項多，飲食限制請看包裝標示" if diet else "",
+                    "_w": total if has_total else 999,
+                })
         if not rows:
             st.info("沒有符合條件的餐點。可以調高預算、放寬時間，或關掉「只看現在有開的」。")
         else:
             df = pd.DataFrame(rows).sort_values(["_w", "店家"]).drop(columns="_w")
             st.dataframe(df, hide_index=True, width="stretch")
             st.caption("依總時長排序：總時長＝走路＋排隊＋點完餐等餐（有同學回報就用回報，沒有就用推估）。"
-                       "「無法估計」的店不會被時間條件過濾掉。便利商店的品項太多，沒有列在這裡，請看首頁的貨架狀態。")
+                       "「無法估計」的店不會被時間條件過濾掉。便利商店品項太多，以貨架分類列出，價格是常見價格帶。")
 
     # -----------------------------------------------------------------------
     with tab_info:
