@@ -234,3 +234,6 @@ __marimo__/
 tools/
 data/trial/road_reports.csv
 data/trial/prep_reports.csv
+
+# 實測現場照片（有同學的臉，不上傳）
+實測照片/

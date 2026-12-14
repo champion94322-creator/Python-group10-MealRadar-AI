@@ -317,6 +317,8 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, futu
     st.divider()
     st.markdown("**📷 拍照讓 AI 判斷**")
     st.caption(f"照片會先模糊人臉、去除定位資訊，{T.PHOTO_MAX_AGE} 分鐘後自動刪除。請盡量從背後或遠處拍，不要拍到別人的正臉。")
+    st.caption("📸 拍清楚才準：排隊要拍到**點餐櫃台和整條隊伍**；隔著玻璃容易反光、看不到店內。"
+               "門口沒人排但**內用座位坐滿**時，AI 可能算成不用等，請改用上面的按鈕回報。")
     kinds = ["排隊人潮", "鮮食櫃"] if is_cvs else ["排隊人潮"]
     kind = st.radio("要拍什麼？", kinds, horizontal=True, key="t_photo_kind")
     photo = st.file_uploader("上傳或拍一張照片", type=["jpg", "jpeg", "png"], key=f"t_photo_{store_id}")
