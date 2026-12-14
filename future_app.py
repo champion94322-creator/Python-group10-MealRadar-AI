@@ -200,7 +200,7 @@ def level_section(sid: str, reports: pd.DataFrame) -> None:
         c1.markdown(F.avatar_svg(character, frame), unsafe_allow_html=True)   # 固定的 SVG，不含使用者輸入
         acc = "還沒有可比對的回報" if stats["accuracy"] is None else \
             f"{stats['accuracy']:.0%}（{stats['matched']}/{stats['checked']} 次和別人相符）"
-        c2.markdown(f"**🧪 {tier['badge']} {tier['name']}**　回報 {stats['count']} 次・準確率 {acc}")
+        c2.markdown(f"**{tier['badge']} {tier['name']}**　回報 {stats['count']} 次・準確率 {acc}")
         c2.caption(tier["next_hint"] or "已經是最高等級 💎")
 
         if tier["index"] == 0:

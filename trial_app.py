@@ -124,8 +124,7 @@ def render(sid: str, diet: set[str], live_on: bool, local: bool = False) -> None
     # -----------------------------------------------------------------------
     with tab_report:
         st.info("📷 要上傳**人潮或貨架照片**：先在下面選店家，再滑到最下面的「拍照讓 AI 判斷」。")
-        if future_on:
-            FA.level_section(sid, data.reports)
+        FA.level_section(sid, data.reports)   # 回報等級與頭貼：不用打開 🧪 也看得到
         FA.road_report_section(sid, now)   # 路況、下雨：不用打開 🧪 也能回報
         _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, future_on)
 
@@ -373,7 +372,7 @@ def _report_tab(sid, data, now, reports_file, demo_time, live, data_, now_, futu
             "店家": rep["store_id"].map(snames),
             "項目": [inames.get(t, "排隊人潮") if t else "排隊人潮" for t in rep["target"]],
             "回報": [what(r) for _, r in rep.iterrows()],
-            "是你": (rep["session_id"] == sid).map({True: FA.avatar(sid, d.reports) if future_on else "✔", False: ""}),
+            "是你": (rep["session_id"] == sid).map({True: FA.avatar(sid, d.reports), False: ""}),
         }).head(20), hide_index=True, width="stretch")
 
     feed()
